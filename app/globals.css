@@ -1,0 +1,122 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-arabic: "Amiri", Georgia, serif;
+}
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+  background-color: #f6f9f7;
+  color: #0f172a;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+}
+
+.font-arabic {
+  font-family: "Amiri", Georgia, serif;
+  line-height: 2;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle Islamic 8-point geometric lattice overlay */
+.islamic-lattice {
+  background-image:
+    radial-gradient(circle at 25% 25%, rgba(197, 155, 39, 0.08) 1px, transparent 1px),
+    radial-gradient(circle at 75% 75%, rgba(197, 155, 39, 0.06) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+/* Running text marquee for Android TV */
+@keyframes tv-marquee {
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(-50%); }
+}
+
+.animate-tv-marquee {
+  display: flex;
+  width: max-content;
+  animation: tv-marquee var(--marquee-duration, 36s) linear infinite;
+}
+
+.animate-tv-marquee:hover {
+  animation-play-state: paused;
+}
+
+@keyframes tv-ken-burns-a {
+  0% { transform: scale(1.0) translate3d(0, 0, 0); }
+  50% { transform: scale(1.11) translate3d(-1.5%, -1%, 0); }
+  100% { transform: scale(1.04) translate3d(1%, -0.5%, 0); }
+}
+
+@keyframes tv-ken-burns-b {
+  0% { transform: scale(1.05) translate3d(1.2%, 0.5%, 0); }
+  50% { transform: scale(1.13) translate3d(-1%, -1.2%, 0); }
+  100% { transform: scale(1.01) translate3d(0, 0, 0); }
+}
+
+.animate-ken-burns-a {
+  animation: tv-ken-burns-a 28s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+.animate-ken-burns-b {
+  animation: tv-ken-burns-b 32s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+@keyframes tv-eq-bar {
+  0%, 100% { transform: scaleY(0.28); }
+  50% { transform: scaleY(1); }
+}
+
+.animate-tv-eq-bar {
+  transform-origin: bottom center;
+  animation: tv-eq-bar var(--eq-dur, 0.9s) ease-in-out infinite;
+}
+
+@keyframes tv-mote-drift {
+  0% { transform: translateY(0) translateX(0); opacity: 0; }
+  20% { opacity: 0.55; }
+  80% { opacity: 0.35; }
+  100% { transform: translateY(-90px) translateX(18px); opacity: 0; }
+}
+
+.animate-tv-mote {
+  animation: tv-mote-drift var(--mote-dur, 12s) ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-tv-marquee,
+  .animate-ken-burns-a,
+  .animate-ken-burns-b,
+  .animate-tv-eq-bar,
+  .animate-tv-mote {
+    animation: none;
+  }
+}
+
+/* Clean PDF print rules */
+@media print {
+  aside, header, .no-print {
+    display: none !important;
+  }
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+}

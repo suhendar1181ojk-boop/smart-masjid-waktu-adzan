@@ -1,0 +1,2343 @@
+<script>
+  var APP = {
+    initialView: 'app',
+    session: null,
+    activeView: 'dashboard',
+    prayerTab: 'daily',
+    serverOffsetMs: 0,
+    tvData: null,
+    tvSlides: [],
+    tvSlideIndex: 0,
+    tvSlideTimer: null,
+    tvClockTimer: null,
+    tvPollTimer: null,
+    dashClockTimer: null,
+    dashCountdown: null,
+    dashChart: null,
+    finChart: null,
+    finCache: null,
+    officersCache: { imam: [], muazin: [], khateeb: [], speakers: [] },
+    dutiesCache: [],
+    activitiesCache: [],
+    announcementsCache: [],
+    eventsCache: [],
+    doaCache: null,
+    doaTab: 'doa',
+    doaCounts: {},
+    tvWallIndex: 0,
+    tvRefreshing: false,
+    alarmCtx: null,
+    alarmStopFn: null,
+    lastAlarmKey: null,
+    lastBeepSec: null
+  };
+
+  var ALL_PRAYERS = ['Imsak', 'Subuh', 'Syuruq', 'Zuhur', 'Asar', 'Magrib', 'Isya'];
+  var PRAYER_NOTES = {
+    Imsak: 'Batas sahur',
+    Subuh: 'Fajar',
+    Syuruq: 'Terbit',
+    Zuhur: 'Tengah hari',
+    Asar: 'Sore',
+    Magrib: 'Senja',
+    Isya: 'Malam'
+  };
+  var MONTH_NAMES = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+  var VIEW_TITLES = {
+    dashboard: 'Dashboard',
+    prayer: 'Jadwal Salat (Muhammadiyah)',
+    iqomah: 'Kontrol Azan & Iqomah',
+    doa: 'Doa Harian & Zikir Pagi Petang',
+    officers: 'Imam & Petugas',
+    duty: 'Jadwal Tugas & Pengganti',
+    hijri: 'Kalender Hijriah & Hari Besar',
+    finance: 'Keuangan Multi-Dana',
+    activities: 'Kegiatan & Kajian',
+    announcements: 'Pengumuman & Running Text',
+    inventory: 'Inventaris Masjid',
+    maintenance: 'Pemeliharaan Fasilitas',
+    documents: 'Surat & Dokumen',
+    audit: 'Audit Log Aktivitas',
+    settings: 'Pengaturan Masjid & TV',
+    users: 'Pengguna & Password'
+  };
+
+  function el(id) { return document.getElementById(id); }
+
+  function escapeHtml(val) {
+    return String(val === undefined || val === null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatRupiah(n) {
+    var num = Math.round(Number(n) || 0);
+    var sign = num < 0 ? '-' : '';
+    var abs = Math.abs(num).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    return sign + 'Rp ' + abs;
+  }
+
+  function formatHMS(sec) {
+    var s = Math.max(0, Math.floor(sec));
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var r = s % 60;
+    return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+  }
+
+  function formatMS(sec) {
+    var s = Math.max(0, Math.floor(sec));
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+  }
+
+  function jakartaDateParts(nowMs) {
+    var d = new Date(nowMs);
+    var fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    });
+    var parts = fmt.formatToParts(d);
+    var map = {};
+    parts.forEach(function (p) { map[p.type] = p.value; });
+    var hh = map.hour === '24' ? '00' : map.hour;
+    return {
+      year: Number(map.year),
+      month: Number(map.month),
+      day: Number(map.day),
+      isoDate: map.year + '-' + map.month + '-' + map.day,
+      hh: hh,
+      mm: map.minute,
+      ss: map.second,
+      labelDate: d.toLocaleDateString('id-ID', {
+        timeZone: 'Asia/Jakarta',
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric'
+      })
+    };
+  }
+
+  function showToast(msg, kind) {
+    var wrap = el('toast-wrap');
+    if (!wrap) return;
+    var node = document.createElement('div');
+    node.className = 'toast ' + (kind || 'info');
+    node.textContent = msg;
+    wrap.appendChild(node);
+    setTimeout(function () {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }, 3600);
+  }
+
+  function hasPerm(perm) {
+    if (!APP.session) return false;
+    var list = APP.session.permissions || [];
+    if (list.indexOf('*') !== -1) return true;
+    return list.indexOf(perm) !== -1;
+  }
+
+  function gasCall(fnName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Koneksi google.script.run tidak tersedia di lingkungan ini.'));
+        return;
+      }
+      var runner = google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(function (err) {
+          var msg = (err && err.message) ? err.message : String(err || 'Terjadi kesalahan server.');
+          if (msg.indexOf('Sesi telah berakhir') !== -1) {
+            clearSessionAndShowLogin('Sesi Anda telah berakhir. Silakan login kembali.');
+          }
+          reject(new Error(msg));
+        });
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* INISIALISASI                                                           */
+  /* ---------------------------------------------------------------------- */
+  document.addEventListener('DOMContentLoaded', function () {
+    var body = document.body;
+    APP.initialView = body.getAttribute('data-initial-view') || 'app';
+    var srvIso = body.getAttribute('data-server-time');
+    if (srvIso) {
+      var parsedMs = Date.parse(srvIso);
+      if (!isNaN(parsedMs)) APP.serverOffsetMs = parsedMs - Date.now();
+    }
+
+    initMonthYearSelectors();
+    initDefaultFormDates();
+    updateFinanceCategoryOptions();
+
+    window.addEventListener('online', function () {
+      if (APP.initialView === 'tv') loadTVData(true);
+    });
+
+    if (APP.initialView === 'tv') {
+      startTVMode();
+    } else {
+      restoreSessionOrShowLogin();
+    }
+  });
+
+  function initMonthYearSelectors() {
+    var nowP = jakartaDateParts(Date.now() + APP.serverOffsetMs);
+    var opts = MONTH_NAMES.map(function (m, idx) {
+      var v = idx + 1;
+      return '<option value="' + v + '"' + (v === nowP.month ? ' selected' : '') + '>' + m + '</option>';
+    }).join('');
+    if (el('prayer-month-select')) el('prayer-month-select').innerHTML = opts;
+    if (el('hijri-month-select')) el('hijri-month-select').innerHTML = opts;
+    if (el('prayer-year-input')) el('prayer-year-input').value = nowP.year;
+    if (el('hijri-year-input')) el('hijri-year-input').value = nowP.year;
+  }
+
+  function initDefaultFormDates() {
+    var today = jakartaDateParts(Date.now() + APP.serverOffsetMs).isoDate;
+    ['du-date', 'fx-date', 'ac-date', 'an-start', 'mn-date', 'dc-date'].forEach(function (id) {
+      var node = el(id);
+      if (node && !node.value) node.value = today;
+    });
+    if (el('an-end') && !el('an-end').value) el('an-end').value = '2030-12-31';
+  }
+
+  function openTvMode() {
+    if (typeof window !== 'undefined') {
+      try {
+        var url = new URL(window.location.href);
+        url.searchParams.set('view', 'tv');
+        window.location.href = url.toString();
+      } catch (e) {
+        window.location.search = '?view=tv';
+      }
+    }
+  }
+
+  function toggleMobileMenu(show) {
+    var sb = el('sidebar');
+    var bd = el('sidebar-backdrop');
+    if (sb) sb.classList.toggle('open', !!show);
+    if (bd) bd.classList.toggle('open', !!show);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* AUTENTIKASI & SESI                                                     */
+  /* ---------------------------------------------------------------------- */
+  function restoreSessionOrShowLogin() {
+    var saved = null;
+    try { saved = JSON.parse(sessionStorage.getItem('sm_session') || 'null'); } catch (e) {}
+    if (!saved || !saved.token) {
+      clearSessionAndShowLogin('');
+      return;
+    }
+    gasCall('validateSession', saved.token)
+      .then(function (res) {
+        if (res && res.ok && res.session) {
+          APP.session = res.session;
+          APP.session.permissions = res.permissions || res.session.permissions || [];
+          sessionStorage.setItem('sm_session', JSON.stringify(APP.session));
+          enterAdminShell();
+        } else {
+          clearSessionAndShowLogin('');
+        }
+      })
+      .catch(function () {
+        clearSessionAndShowLogin('');
+      });
+  }
+
+  function clearSessionAndShowLogin(message) {
+    APP.session = null;
+    try { sessionStorage.removeItem('sm_session'); } catch (e) {}
+    if (APP.dashClockTimer) { clearInterval(APP.dashClockTimer); APP.dashClockTimer = null; }
+    el('tv-shell').classList.add('hidden');
+    el('admin-shell').classList.add('hidden');
+    el('login-screen').classList.remove('hidden');
+    var errBox = el('login-error');
+    if (message) {
+      errBox.textContent = message;
+      errBox.classList.remove('hidden');
+    } else {
+      errBox.classList.add('hidden');
+    }
+  }
+
+  function handleLogin(e) {
+    e.preventDefault();
+    var u = el('login-username').value.trim();
+    var p = el('login-password').value;
+    var errBox = el('login-error');
+    var btn = el('login-submit');
+    errBox.classList.add('hidden');
+    btn.disabled = true;
+    btn.textContent = 'Memverifikasi...';
+
+    gasCall('authenticateUser', u, p)
+      .then(function (res) {
+        btn.disabled = false;
+        btn.textContent = 'Masuk ke Dashboard';
+        if (!res || !res.ok) {
+          errBox.textContent = (res && res.message) ? res.message : 'Login gagal.';
+          errBox.classList.remove('hidden');
+          return;
+        }
+        APP.session = res.session;
+        try { sessionStorage.setItem('sm_session', JSON.stringify(APP.session)); } catch (err) {}
+        el('login-password').value = '';
+        showToast('Selamat datang, ' + APP.session.fullName + '.', 'ok');
+        enterAdminShell();
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        btn.textContent = 'Masuk ke Dashboard';
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      });
+  }
+
+  function handleLogout() {
+    var tok = APP.session ? APP.session.token : '';
+    if (tok) {
+      gasCall('logout', tok).catch(function () {});
+    }
+    clearSessionAndShowLogin('');
+    showToast('Anda telah keluar dari sistem.', 'info');
+  }
+
+  function enterAdminShell() {
+    el('tv-shell').classList.add('hidden');
+    el('login-screen').classList.add('hidden');
+    el('admin-shell').classList.remove('hidden');
+
+    el('sidebar-user-name').textContent = APP.session.fullName;
+    el('sidebar-user-role').textContent = APP.session.role;
+    el('topbar-user-pill').textContent = APP.session.role;
+
+    applySidebarRbac();
+
+    if (APP.dashClockTimer) clearInterval(APP.dashClockTimer);
+    tickAdminClock();
+    APP.dashClockTimer = setInterval(tickAdminClock, 1000);
+
+    switchView('dashboard');
+  }
+
+  function applySidebarRbac() {
+    var btns = document.querySelectorAll('#sidebar .nav-btn[data-perm]');
+    for (var i = 0; i < btns.length; i++) {
+      var perm = btns[i].getAttribute('data-perm');
+      var allowed = hasPerm(perm);
+      if (perm === 'tv_settings') {
+        allowed = hasPerm('tv_settings') || hasPerm('settings');
+      }
+      btns[i].classList.toggle('hidden', !allowed);
+    }
+    if (el('fin-form-card')) el('fin-form-card').classList.toggle('hidden', !hasPerm('finance'));
+    if (el('user-mgmt-panel')) {
+      var canUsers = APP.session.role === 'Super Admin' || APP.session.role === 'Ketua DKM';
+      el('user-mgmt-panel').classList.toggle('hidden', !canUsers);
+    }
+  }
+
+  function tickAdminClock() {
+    var p = jakartaDateParts(Date.now() + APP.serverOffsetMs);
+    if (el('topbar-clock')) {
+      el('topbar-clock').textContent = p.labelDate + ' • ' + p.hh + ':' + p.mm + ':' + p.ss + ' WIB';
+    }
+    if (APP.dashCountdown && APP.dashCountdown.targetTimestamp && el('dash-next-countdown')) {
+      var rem = Math.max(0, Math.floor((APP.dashCountdown.targetTimestamp - (Date.now() + APP.serverOffsetMs)) / 1000));
+      el('dash-next-countdown').textContent = (APP.dashCountdown.phaseLabel || '') + ' (' + formatHMS(rem) + ')';
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* NAVIGASI ANTAR MODUL                                                   */
+  /* ---------------------------------------------------------------------- */
+  function switchView(view) {
+    APP.activeView = view;
+    toggleMobileMenu(false);
+
+    var sections = document.querySelectorAll('.view-section');
+    for (var i = 0; i < sections.length; i++) sections[i].classList.add('hidden');
+    var target = el('view-' + view);
+    if (target) target.classList.remove('hidden');
+
+    var navBtns = document.querySelectorAll('#sidebar .nav-btn');
+    for (var j = 0; j < navBtns.length; j++) {
+      navBtns[j].classList.toggle('active', navBtns[j].getAttribute('data-view') === view);
+    }
+
+    if (el('topbar-title')) el('topbar-title').textContent = VIEW_TITLES[view] || 'SMART MOSQUE';
+
+    if (view === 'dashboard') loadDashboard();
+    else if (view === 'prayer') { loadPrayerSettingsForm(); loadPrayerSchedule(); }
+    else if (view === 'iqomah') loadIqomahPanel();
+    else if (view === 'doa') loadDoaPanel();
+    else if (view === 'officers') loadOfficers();
+    else if (view === 'duty') loadDutyPanel();
+    else if (view === 'hijri') loadHijri();
+    else if (view === 'finance') loadFinance();
+    else if (view === 'activities') loadActivities();
+    else if (view === 'announcements') loadAnnouncements();
+    else if (view === 'inventory') loadInventory();
+    else if (view === 'maintenance') loadMaintenance();
+    else if (view === 'documents') loadDocuments();
+    else if (view === 'audit') loadAuditLogs();
+    else if (view === 'settings') loadSettingsPanel();
+    else if (view === 'users') loadUsersPanel();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* ANDROID TV DIGITAL SIGNAGE (?view=tv)                                  */
+  /* ---------------------------------------------------------------------- */
+  function startTVMode() {
+    el('login-screen').classList.add('hidden');
+    el('admin-shell').classList.add('hidden');
+    el('tv-shell').classList.remove('hidden');
+
+    try {
+      var cached = JSON.parse(localStorage.getItem('sm_tv_cache') || 'null');
+      if (cached) applyTVData(cached, true);
+    } catch (e) {}
+
+    loadTVData(false);
+    if (APP.tvClockTimer) clearInterval(APP.tvClockTimer);
+    tickTVClock();
+    APP.tvClockTimer = setInterval(tickTVClock, 1000);
+
+    if (APP.tvPollTimer) clearInterval(APP.tvPollTimer);
+    APP.tvPollTimer = setInterval(function () { loadTVData(true); }, 30000);
+  }
+
+  function loadTVData(isSilent) {
+    if (APP.tvRefreshing) return;
+    APP.tvRefreshing = true;
+    gasCall('getTVDisplayData')
+      .then(function (data) {
+        APP.tvRefreshing = false;
+        if (!data) return;
+        if (data.serverTimeMs) APP.serverOffsetMs = data.serverTimeMs - Date.now();
+        try { localStorage.setItem('sm_tv_cache', JSON.stringify(data)); } catch (e) {}
+        el('tv-offline-badge').classList.add('hidden');
+        applyTVData(data, false);
+      })
+      .catch(function () {
+        APP.tvRefreshing = false;
+        el('tv-offline-badge').classList.remove('hidden');
+        if (!isSilent) {
+          el('tv-sync-info').textContent = 'Offline - memakai data tersimpan';
+        }
+      });
+  }
+
+  var TV_THEME_LIST = [
+    { id: 'emerald', name: 'Emerald Nabawi', desc: 'Hijau zamrud klasik', bg: 'linear-gradient(135deg,#04241D,#064E3B)', accent: '#E2C25F', tile: '#047857', light: false },
+    { id: 'navy', name: 'Midnight Sapphire', desc: 'Biru malam elegan', bg: 'linear-gradient(135deg,#071525,#102849)', accent: '#F0C75E', tile: '#1D4ED8', light: false },
+    { id: 'charcoal', name: 'Obsidian Gold', desc: 'Arang kontras tinggi', bg: 'linear-gradient(135deg,#0E1111,#1D2220)', accent: '#E5BE5C', tile: '#A6821F', light: false },
+    { id: 'teal', name: 'Turquoise Andalus', desc: 'Toska Alhambra', bg: 'linear-gradient(135deg,#052930,#0E5860)', accent: '#F3D081', tile: '#0F766E', light: false },
+    { id: 'burgundy', name: 'Royal Kiswah', desc: 'Marun bernuansa emas', bg: 'linear-gradient(135deg,#2A0A13,#581C2E)', accent: '#ECC86E', tile: '#9F1239', light: false },
+    { id: 'bronze', name: 'Desert Sand', desc: 'Perunggu Haramain', bg: 'linear-gradient(135deg,#281A0F,#5C3D24)', accent: '#F3D28A', tile: '#92400E', light: false },
+    { id: 'slate', name: 'Granite Modern', desc: 'Abu granit & cyan', bg: 'linear-gradient(135deg,#111827,#334155)', accent: '#67E8F9', tile: '#0E7490', light: false },
+    { id: 'violet', name: 'Twilight Lavender', desc: 'Ungu senja Magrib', bg: 'linear-gradient(135deg,#1E1233,#3C2466)', accent: '#F5D076', tile: '#6D28D9', light: false },
+    { id: 'forest', name: 'Olive Medina', desc: 'Hijau zaitun teduh', bg: 'linear-gradient(135deg,#1A2514,#364D24)', accent: '#E9D373', tile: '#4D7C0F', light: false },
+    { id: 'ivory', name: 'Marble Daylight', desc: 'Marmer terang siang', bg: 'linear-gradient(135deg,#FAF8F2,#EDE7D9)', accent: '#065F46', tile: '#064E3B', light: true }
+  ];
+
+  var TV_LAYOUT_LIST = ['classic', 'centered', 'sidebar', 'cinema', 'video_doa'];
+  var TV_WALL_LIST = ['hero', 'dawn', 'courtyard', 'interior', 'night'];
+
+  function applyTvWallpaper(st) {
+    var layer = el('tv-wallpaper-layer');
+    if (!layer) return;
+    TV_WALL_LIST.concat(['custom', 'none']).forEach(function (w) { layer.classList.remove('tv-wall-' + w); });
+    layer.style.backgroundImage = '';
+    var mode = st.tvWallpaperMode || 'slide';
+    var customList = Array.isArray(st.tvCustomWallpapers) ? st.tvCustomWallpapers : [];
+    var op = (st.tvWallpaperOpacity !== undefined && st.tvWallpaperOpacity !== null && st.tvWallpaperOpacity !== '')
+      ? Number(st.tvWallpaperOpacity)
+      : 28;
+    if (st.tvLayout === 'cinema') op = Math.max(42, op);
+
+    if (mode === 'none') {
+      layer.classList.add('tv-wall-none');
+      layer.style.opacity = '0';
+      return;
+    }
+
+    if (mode === 'custom' && customList.length > 0) {
+      var activeId = st.tvCustomWallpaperActiveId || '';
+      var chosenCustom = null;
+      if (activeId) {
+        chosenCustom = customList.filter(function (c) { return c.id === activeId; })[0] || null;
+      }
+      if (!chosenCustom) {
+        chosenCustom = customList[APP.tvWallIndex % customList.length];
+      }
+      layer.classList.add('tv-wall-custom');
+      layer.style.backgroundImage = 'url("' + String(chosenCustom.imageUrl).replace(/"/g, '%22') + '")';
+      layer.style.opacity = String(Math.max(0, Math.min(0.85, op / 100)));
+      return;
+    }
+
+    if (mode === 'slide' && customList.length > 0) {
+      var totalSlots = TV_WALL_LIST.length + customList.length;
+      var slotIdx = APP.tvWallIndex % totalSlots;
+      if (slotIdx >= TV_WALL_LIST.length) {
+        var cw = customList[slotIdx - TV_WALL_LIST.length];
+        layer.classList.add('tv-wall-custom');
+        layer.style.backgroundImage = 'url("' + String(cw.imageUrl).replace(/"/g, '%22') + '")';
+        layer.style.opacity = String(Math.max(0, Math.min(0.85, op / 100)));
+        return;
+      }
+    }
+
+    var chosen = TV_WALL_LIST.indexOf(mode) !== -1 ? mode : TV_WALL_LIST[APP.tvWallIndex % TV_WALL_LIST.length];
+    layer.classList.add('tv-wall-' + chosen);
+    layer.style.opacity = String(Math.max(0, Math.min(0.85, op / 100)));
+  }
+
+  function applyTVData(data, fromCache) {
+    APP.tvData = data;
+    var st = data.settings || {};
+    var shell = el('tv-shell');
+    TV_THEME_LIST.forEach(function (t) { shell.classList.remove('theme-' + t.id); });
+    var chosen = TV_THEME_LIST.some(function (t) { return t.id === st.tvTheme; }) ? st.tvTheme : 'emerald';
+    shell.classList.add('theme-' + chosen);
+
+    TV_LAYOUT_LIST.forEach(function (l) { shell.classList.remove('layout-' + l); });
+    var chosenLayout = TV_LAYOUT_LIST.indexOf(st.tvLayout) !== -1 ? st.tvLayout : 'classic';
+    shell.classList.add('layout-' + chosenLayout);
+
+    applyTvWallpaper(st);
+    updateTvVideoOverlayState(data);
+
+    el('tv-mosque-name').textContent = st.mosqueName || 'Masjid Nurul Hidayah';
+    el('tv-mosque-address').textContent = (st.address || 'Jakarta, Indonesia') + ' • Metode ' + ((data.prayerSettings && data.prayerSettings.method) || 'Muhammadiyah');
+
+    if (data.hijriToday && data.hijriToday.formatted) {
+      el('tv-hijri-date').textContent = data.hijriToday.formatted;
+    }
+
+    var syncParts = jakartaDateParts(Date.now() + APP.serverOffsetMs);
+    el('tv-sync-info').textContent = fromCache
+      ? 'Cache tersimpan'
+      : 'Sinkron: ' + syncParts.hh + ':' + syncParts.mm + ' WIB';
+
+    var activeDuty = findActiveDuty(data.duties || []);
+    var officerMap = buildOfficerMap(data.officers || {});
+    var imamObj = activeDuty
+      ? (officerMap[activeDuty.substituteImamId] || officerMap[activeDuty.imamId])
+      : ((data.officers && data.officers.imam && data.officers.imam[0]) || null);
+    var muazinObj = activeDuty
+      ? officerMap[activeDuty.muazinId]
+      : ((data.officers && data.officers.muazin && data.officers.muazin[0]) || null);
+    var khatibObj = activeDuty
+      ? officerMap[activeDuty.khateebId]
+      : ((data.officers && data.officers.khateeb && data.officers.khateeb[0]) || null);
+
+    el('tv-imam-name').textContent = imamObj ? imamObj.fullName : 'Ust. H. Abdul Malik Al-Hafiz';
+    el('tv-muazin-name').textContent = muazinObj ? muazinObj.fullName : '-';
+    el('tv-khatib-name').textContent = khatibObj ? khatibObj.fullName : '-';
+
+    renderTVPrayerStrip(data.prayerToday || {}, data.countdown && data.countdown.nextPrayer);
+    updateTVMarquee(data.announcements || [], st.tvRunningTextSpeedSec || 36);
+
+    var prevCount = APP.tvSlides.length;
+    APP.tvSlides = buildTVSlides(data, imamObj, muazinObj, khatibObj);
+    if (APP.tvSlideIndex >= APP.tvSlides.length) APP.tvSlideIndex = 0;
+    renderCurrentTVSlide();
+
+    var intervalMs = Math.max(5, Number(st.tvSlideIntervalSec) || 12) * 1000;
+    if (APP.tvSlideTimer && prevCount !== APP.tvSlides.length) {
+      clearInterval(APP.tvSlideTimer);
+      APP.tvSlideTimer = null;
+    }
+    if (!APP.tvSlideTimer) {
+      APP.tvSlideTimer = setInterval(function () {
+        if (!APP.tvSlides.length) return;
+        APP.tvSlideIndex = (APP.tvSlideIndex + 1) % APP.tvSlides.length;
+        APP.tvWallIndex += 1;
+        applyTvWallpaper((APP.tvData && APP.tvData.settings) || {});
+        renderCurrentTVSlide();
+      }, intervalMs);
+    }
+
+    tickTVClock();
+  }
+
+  function buildOfficerMap(officers) {
+    var map = {};
+    ['imam', 'muazin', 'khateeb', 'speakers'].forEach(function (k) {
+      (officers[k] || []).forEach(function (o) { map[o.id] = o; });
+    });
+    return map;
+  }
+
+  function findActiveDuty(duties) {
+    var today = jakartaDateParts(Date.now() + APP.serverOffsetMs).isoDate;
+    var exact = duties.filter(function (d) { return d.date === today; });
+    if (exact.length > 0) return exact[0];
+    return duties[0] || null;
+  }
+
+  function renderTVPrayerStrip(today, nextPrayer) {
+    var nextName = nextPrayer ? nextPrayer.prayer : '';
+    var html = ALL_PRAYERS.map(function (p) {
+      var isNext = p === nextName;
+      return '<div class="tv-p-tile' + (isNext ? ' next' : '') + '">' +
+        '<div class="tv-p-name">' + escapeHtml(p) + '</div>' +
+        '<div class="tv-p-time font-mono">' + escapeHtml(today[p] || '--:--') + '</div>' +
+        '<div class="tv-p-sub">' + escapeHtml(isNext ? 'Berikutnya' : (PRAYER_NOTES[p] || '')) + '</div>' +
+        '</div>';
+    }).join('');
+    el('tv-prayer-strip').innerHTML = html;
+  }
+
+  function updateTVMarquee(announcements, speedSec) {
+    var node = el('tv-marquee-text');
+    var items = (announcements || []).map(function (a) {
+      return (a.title ? a.title + ': ' : '') + (a.content || '');
+    }).filter(Boolean);
+    node.textContent = items.length > 0
+      ? items.join('   ❖   ')
+      : 'Selamat datang di Masjid Nurul Hidayah Jakarta. Mohon luruskan dan rapatkan saf serta nonaktifkan ponsel saat salat berlangsung.';
+    node.style.animationDuration = Math.max(15, Number(speedSec) || 36) + 's';
+  }
+
+  function buildTVSlides(data, imamObj, muazinObj, khatibObj) {
+    var st = data.settings || {};
+    var slides = [];
+
+    slides.push({
+      title: 'Petugas Ibadah Resmi',
+      html:
+        '<div class="tv-list-row"><div><div class="tv-list-label">Imam Rawatib</div><div class="tv-list-main">' + escapeHtml(imamObj ? imamObj.fullName : '-') + '</div><div class="tv-list-sub">' + escapeHtml((imamObj && imamObj.specialization) || 'Pengurus Imam Masjid') + '</div></div></div>' +
+        '<div class="tv-list-row"><div><div class="tv-list-label">Muazin Bertugas</div><div class="tv-list-main">' + escapeHtml(muazinObj ? muazinObj.fullName : '-') + '</div><div class="tv-list-sub">' + escapeHtml((muazinObj && muazinObj.title) || 'Muazin Masjid') + '</div></div></div>' +
+        '<div class="tv-list-row"><div><div class="tv-list-label">Khatib Jumat</div><div class="tv-list-main">' + escapeHtml(khatibObj ? khatibObj.fullName : '-') + '</div><div class="tv-list-sub">' + escapeHtml((khatibObj && khatibObj.specialization) || 'Khutbah Jumat') + '</div></div></div>'
+    });
+
+    if (st.tvShowActivities !== false && data.activities && data.activities.length > 0) {
+      var actRows = data.activities.slice(0, 3).map(function (a) {
+        return '<div class="tv-list-row">' +
+          '<div style="min-width:0;">' +
+          '<div class="tv-list-label">' + escapeHtml(a.category || 'Kajian') + ' • ' + escapeHtml(a.date || '') + ' ' + escapeHtml(a.time || '') + '</div>' +
+          '<div class="tv-list-main">' + escapeHtml(a.title) + '</div>' +
+          '<div class="tv-list-sub">' + escapeHtml(a.speaker || '-') + ' &bull; ' + escapeHtml(a.location || 'Ruang Utama') + '</div>' +
+          '</div></div>';
+      }).join('');
+      slides.push({ title: 'Agenda Kajian & Kegiatan', html: actRows });
+    }
+
+    if (data.announcements && data.announcements.length > 0) {
+      var annRows = data.announcements.slice(0, 3).map(function (a) {
+        return '<div class="tv-list-row"><div>' +
+          '<div class="tv-list-label">' + escapeHtml(a.category || 'Informasi') + (a.priority === 'Tinggi' ? ' • Prioritas Utama' : '') + '</div>' +
+          '<div class="tv-list-main">' + escapeHtml(a.title) + '</div>' +
+          '<div class="tv-list-sub">' + escapeHtml(a.content) + '</div>' +
+          '</div></div>';
+      }).join('');
+      slides.push({ title: 'Pengumuman Masjid', html: annRows });
+    }
+
+    if (st.tvShowVerses !== false && data.quotes && data.quotes.length > 0) {
+      var qIdx = Math.floor(Date.now() / 60000) % data.quotes.length;
+      var q = data.quotes[qIdx];
+      slides.push({
+        title: (q.kind === 'Hadis' ? 'Hadis Pilihan' : 'Ayat Al-Qur’an Pilihan'),
+        html:
+          '<div class="tv-verse-arabic font-arabic">' + escapeHtml(q.arabic) + '</div>' +
+          '<div class="tv-verse-trans">&ldquo;' + escapeHtml(q.translation) + '&rdquo;</div>' +
+          '<div class="tv-verse-src">' + escapeHtml(q.source) + '</div>'
+      });
+    }
+
+    if (st.tvShowDailyDoa !== false) {
+      var doaList = data.dailyDoa || [];
+      if (doaList.length > 0) {
+        var dItem = doaList[Math.floor(Date.now() / 60000) % doaList.length];
+        slides.push({
+          title: 'Doa Harian • ' + (dItem.title || ''),
+          html:
+            '<div class="tv-verse-arabic font-arabic">' + escapeHtml(dItem.arabic) + '</div>' +
+            '<div class="tv-verse-trans">&ldquo;' + escapeHtml(dItem.translation) + '&rdquo;</div>' +
+            '<div class="tv-verse-src">' + escapeHtml(dItem.source || '') + '</div>'
+        });
+      }
+      var zikirAll = data.zikir || [];
+      if (zikirAll.length > 0) {
+        var hr = Number(jakartaDateParts(Date.now() + APP.serverOffsetMs).hh);
+        var zGrp = hr >= 15 ? 'petang' : 'pagi';
+        var zPool = zikirAll.filter(function (z) { return z.group === zGrp; });
+        var zItem = (zPool.length ? zPool : zikirAll)[Math.floor(Date.now() / 60000) % (zPool.length || zikirAll.length)];
+        slides.push({
+          title: (zGrp === 'petang' ? 'Zikir Petang' : 'Zikir Pagi') + ' • ' + (zItem.title || '') + ' (' + (zItem.repeatCount || 1) + '×)',
+          html:
+            '<div class="tv-verse-arabic font-arabic">' + escapeHtml(zItem.arabic) + '</div>' +
+            '<div class="tv-verse-trans">&ldquo;' + escapeHtml(zItem.translation) + '&rdquo;</div>' +
+            '<div class="tv-verse-src">' + escapeHtml(zItem.source || '') + '</div>'
+        });
+      }
+    }
+
+    if (st.tvShowDonation !== false) {
+      slides.push({
+        title: 'Infak, Sedekah & Wakaf',
+        html:
+          '<div class="tv-donation-box">' +
+          '<div class="tv-donation-bank">' + escapeHtml(st.bankName || 'Bank Syariah Indonesia (BSI)') + '</div>' +
+          '<div class="tv-donation-acct font-mono">' + escapeHtml(st.bankAccount || '7148 2094 5510') + '</div>' +
+          '<div class="tv-list-main" style="font-size:clamp(13px,1.1vw,18px);">a.n. ' + escapeHtml(st.bankHolder || 'DKM Masjid Nurul Hidayah') + '</div>' +
+          '</div>'
+      });
+    }
+
+    var todayIso = jakartaDateParts(Date.now() + APP.serverOffsetMs).isoDate;
+    var upcoming = (data.events || []).filter(function (ev) {
+      return !ev.estimatedGregorianDate || ev.estimatedGregorianDate >= todayIso;
+    }).slice(0, 3);
+    if (upcoming.length > 0) {
+      var evRows = upcoming.map(function (ev) {
+        return '<div class="tv-list-row"><div>' +
+          '<div class="tv-list-label">' + escapeHtml(ev.hijriDateLabel || '') + '</div>' +
+          '<div class="tv-list-main">' + escapeHtml(ev.title) + '</div>' +
+          '<div class="tv-list-sub">Perkiraan Masehi: ' + escapeHtml(ev.estimatedGregorianDate || '-') + '</div>' +
+          '</div></div>';
+      }).join('');
+      slides.push({ title: 'Hari Besar Islam Mendatang', html: evRows });
+    }
+
+    return slides;
+  }
+
+  function renderCurrentTVSlide() {
+    if (!APP.tvSlides.length) return;
+    var s = APP.tvSlides[APP.tvSlideIndex];
+    el('tv-slide-title').textContent = s.title;
+    var body = el('tv-slide-body');
+    body.style.animation = 'none';
+    body.innerHTML = s.html;
+    void body.offsetWidth;
+    body.style.animation = 'tvFadeIn 0.55s ease';
+    el('tv-slide-counter').textContent = (APP.tvSlideIndex + 1) + ' / ' + APP.tvSlides.length;
+    el('tv-slide-dots').innerHTML = APP.tvSlides.map(function (_, i) {
+      return '<span class="tv-slide-dot' + (i === APP.tvSlideIndex ? ' active' : '') + '"></span>';
+    }).join('');
+  }
+
+  function tickTVClock() {
+    var nowMs = Date.now() + APP.serverOffsetMs;
+    var p = jakartaDateParts(nowMs);
+    el('tv-clock-hm').textContent = p.hh + ':' + p.mm;
+    el('tv-clock-sec').textContent = ':' + p.ss;
+    el('tv-gregorian-date').textContent = p.labelDate;
+
+    var np = APP.tvData && APP.tvData.countdown && APP.tvData.countdown.nextPrayer;
+    if (!np) return;
+
+    var rem = Math.max(0, Math.floor(((np.targetTimestamp || nowMs) - nowMs) / 1000));
+    el('tv-next-kicker').textContent = np.phaseLabel || ('Menuju Azan ' + np.prayer);
+    el('tv-next-prayer-name').textContent = np.prayer || '-';
+    el('tv-next-time').textContent = 'Pukul ' + (np.time || '--:--') + ' WIB';
+    el('tv-next-countdown').textContent = formatHMS(rem);
+
+    var overlay = el('tv-phase-overlay');
+    var iqSub = el('tv-phase-iqomah-sub');
+    var phase = np.phase || 'pre_azan';
+    var iqCfg = (APP.tvData && APP.tvData.countdown && APP.tvData.countdown.iqomah) || {};
+    var alarmOn = iqCfg.alarmEnabled !== false;
+    var toneId = iqCfg.alarmTone || 'bedug_masjid';
+    var volPct = (iqCfg.alarmVolume === 0 || isFinite(Number(iqCfg.alarmVolume))) ? Number(iqCfg.alarmVolume) : 85;
+    var azanAlarmDur = Math.max(5, Math.min(30, Number(iqCfg.azanAlarmDurationSec) || 12));
+    var iqomahAlarmDur = Math.max(3, Math.min(20, Number(iqCfg.iqomahAlarmDurationSec) || 6));
+    var beepOn = iqCfg.iqomahCountdownBeep !== false;
+
+    if (phase === 'pre_azan') {
+      overlay.classList.add('hidden');
+      overlay.classList.remove('mode-sholat', 'mode-blackout', 'mode-iqomah_now');
+      if (iqSub) iqSub.classList.add('hidden');
+      el('tv-countdown-sub').textContent = 'Menuju azan berikutnya';
+      APP.lastAlarmKey = null;
+      APP.lastBeepSec = null;
+      stopGasAlarm();
+    } else {
+      var useBlankSholat = iqCfg.blankScreenDuringSholat !== false;
+      overlay.classList.remove('hidden', 'mode-sholat', 'mode-blackout', 'mode-iqomah_now');
+      if (phase === 'sholat') {
+        overlay.classList.add(useBlankSholat ? 'mode-blackout' : 'mode-sholat');
+      }
+      if (phase === 'iqomah_now') overlay.classList.add('mode-iqomah_now');
+      stopDoaSpeech();
+      stopTvVideoTimers();
+
+      if (phase === 'azan' && iqSub) {
+        iqSub.textContent = 'Waktu Mundur Menjelang Iqomah ' + np.prayer + ': ' + formatMS(rem);
+        iqSub.classList.remove('hidden');
+      } else if (iqSub) {
+        iqSub.classList.add('hidden');
+      }
+
+      if (alarmOn && (phase === 'azan' || phase === 'iqomah_now')) {
+        var todayIso = (np.today && np.today.date) || jakartaDateParts(nowMs).isoDate;
+        var evKey = iqCfg.manualOverrideEndsAt
+          ? 'manual:' + np.prayer + ':' + phase + ':' + iqCfg.manualOverrideEndsAt
+          : 'auto:' + todayIso + ':' + np.prayer + ':' + phase;
+        if (APP.lastAlarmKey !== evKey) {
+          APP.lastAlarmKey = evKey;
+          playGasAlarm(toneId, phase === 'azan' ? azanAlarmDur : iqomahAlarmDur, volPct, phase === 'iqomah_now');
+        }
+      } else if (phase === 'iqomah_countdown' && alarmOn && beepOn && rem >= 1 && rem <= 10) {
+        if (APP.lastBeepSec !== rem) {
+          APP.lastBeepSec = rem;
+          playGasCountdownBeep(volPct, rem);
+        }
+      } else if (phase === 'sholat') {
+        APP.lastAlarmKey = null;
+        APP.lastBeepSec = null;
+        stopGasAlarm();
+      }
+
+      var cfg = {
+        azan: {
+          kicker: 'WAKTU SALAT TELAH TIBA',
+          heading: 'Azan ' + np.prayer,
+          timer: formatMS(rem),
+          note: 'Mari menjawab panggilan azan dan bersiap melaksanakan salat berjamaah. Doa antara azan dan iqomah tidak ditolak.'
+        },
+        iqomah_countdown: {
+          kicker: 'MENUJU IQOMAH',
+          heading: 'Salat ' + np.prayer,
+          timer: formatMS(rem),
+          note: rem <= 10
+            ? 'Iqomah sebentar lagi, mohon luruskan dan rapatkan saf!'
+            : 'Mohon segera mengambil air wudu, mengisi saf terdepan, dan mengheningkan ponsel.'
+        },
+        iqomah_now: {
+          kicker: 'IQOMAH TELAH TIBA',
+          heading: 'Luruskan & Rapatkan Saf',
+          timer: '00:00',
+          note: 'Salat ' + np.prayer + ' berjamaah akan segera dimulai. Mohon jaga kekhusyukan.'
+        },
+        sholat: {
+          kicker: 'SALAT BERJAMAAH BERLANGSUNG',
+          heading: 'Mohon Tenang & Khusyuk',
+          timer: formatMS(rem),
+          note: 'Layar kembali normal secara otomatis setelah salat ' + np.prayer + ' selesai.'
+        }
+      }[phase];
+
+      el('tv-phase-kicker').textContent = cfg.kicker;
+      el('tv-phase-heading').textContent = cfg.heading;
+      el('tv-phase-countdown').textContent = cfg.timer;
+      el('tv-phase-note').textContent = cfg.note;
+    }
+
+    if (rem === 0 && !APP.tvRefreshing) {
+      loadTVData(true);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* ALARM AUDIO ENGINE (5 PILIHAN NADA)                                    */
+  /* ---------------------------------------------------------------------- */
+  function getGasAudioCtx() {
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!APP.alarmCtx || APP.alarmCtx.state === 'closed') {
+      APP.alarmCtx = new Ctx();
+    }
+    return APP.alarmCtx;
+  }
+
+  function gasScheduleNote(ctx, master, freq, startAt, dur, type, level, freqEnd) {
+    var osc = ctx.createOscillator();
+    var g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, startAt);
+    if (freqEnd && freqEnd !== freq) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(25, freqEnd), startAt + dur);
+    }
+    g.gain.setValueAtTime(0.0001, startAt);
+    g.gain.linearRampToValueAtTime(level, startAt + Math.min(0.03, dur * 0.15));
+    g.gain.exponentialRampToValueAtTime(0.0001, startAt + Math.max(0.08, dur));
+    osc.connect(g);
+    g.connect(master);
+    osc.start(startAt);
+    osc.stop(startAt + dur + 0.04);
+  }
+
+  function gasScheduleAlarmCycle(ctx, master, toneId, t, isIqomah) {
+    if (toneId === 'bedug_masjid') {
+      var step = isIqomah ? 0.42 : 0.52;
+      gasScheduleNote(ctx, master, 128, t, 0.55, 'sine', 0.7, 54);
+      gasScheduleNote(ctx, master, 118, t + step, 0.48, 'sine', 0.62, 50);
+      gasScheduleNote(ctx, master, 132, t + step * 2, 0.6, 'sine', 0.75, 56);
+      gasScheduleNote(ctx, master, 523.25, t + step * 2.6, 1.05, 'sine', 0.34);
+      gasScheduleNote(ctx, master, 659.25, t + step * 3.1, 0.95, 'triangle', 0.26);
+      gasScheduleNote(ctx, master, 783.99, t + step * 3.6, 1.3, 'sine', 0.28);
+      return isIqomah ? 2.8 : 3.2;
+    }
+    if (toneId === 'chime_harmoni') {
+      var notes = isIqomah ? [523.25, 659.25, 783.99, 1046.5] : [392, 493.88, 587.33, 783.99, 987.77];
+      var s = isIqomah ? 0.28 : 0.36;
+      for (var i = 0; i < notes.length; i++) {
+        gasScheduleNote(ctx, master, notes[i], t + i * s, 1.2, 'sine', 0.34);
+      }
+      return notes.length * s + 1.0;
+    }
+    if (toneId === 'sirine_lembut') {
+      var dur = isIqomah ? 1.1 : 1.45;
+      var osc = ctx.createOscillator();
+      var g = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(500, t);
+      osc.frequency.linearRampToValueAtTime(840, t + dur * 0.5);
+      osc.frequency.linearRampToValueAtTime(500, t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.36, t + 0.08);
+      g.gain.linearRampToValueAtTime(0.36, t + dur - 0.12);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + dur + 0.05);
+      return dur + 0.4;
+    }
+    if (toneId === 'beep_klasik') {
+      var bf = isIqomah ? 1174.66 : 1046.5;
+      var offs = isIqomah ? [0, 0.18, 0.36, 0.54] : [0, 0.2, 0.4];
+      for (var j = 0; j < offs.length; j++) {
+        gasScheduleNote(ctx, master, bf, t + offs[j], 0.13, 'square', 0.2);
+      }
+      return isIqomah ? 1.25 : 1.35;
+    }
+    var hijaz = isIqomah ? [587.33, 622.25, 739.99, 880, 739.99] : [587.33, 622.25, 739.99, 783.99, 880, 739.99, 622.25, 587.33];
+    var hs = isIqomah ? 0.34 : 0.38;
+    for (var k = 0; k < hijaz.length; k++) {
+      gasScheduleNote(ctx, master, hijaz[k], t + k * hs, 0.92, 'sine', 0.32);
+    }
+    return hijaz.length * hs + 0.7;
+  }
+
+  function stopGasAlarm() {
+    if (APP.alarmStopFn) {
+      APP.alarmStopFn();
+      APP.alarmStopFn = null;
+    }
+  }
+
+  function playGasAlarm(toneId, durationSec, volumePercent, isIqomah) {
+    var ctx = getGasAudioCtx();
+    if (!ctx) return;
+    var vol = Math.max(0, Math.min(100, Number(volumePercent))) / 100;
+    if (!isFinite(vol) || vol <= 0) return;
+    if (ctx.state !== 'running') {
+      try { ctx.resume(); } catch (e) { return; }
+    }
+    stopGasAlarm();
+    var master = ctx.createGain();
+    master.gain.setValueAtTime(vol * 0.9, ctx.currentTime);
+    master.connect(ctx.destination);
+    var safeDur = Math.max(2, Math.min(30, Number(durationSec) || 12));
+    var cursor = ctx.currentTime + 0.05;
+    var endAt = cursor + safeDur;
+    var guard = 0;
+    while (cursor < endAt && guard < 24) {
+      cursor += Math.max(0.9, gasScheduleAlarmCycle(ctx, master, toneId, cursor, isIqomah));
+      guard++;
+    }
+    var timer = setTimeout(function () {
+      try { master.disconnect(); } catch (e) {}
+      APP.alarmStopFn = null;
+    }, Math.ceil((Math.min(cursor, endAt + 1) - ctx.currentTime) * 1000));
+    APP.alarmStopFn = function () {
+      clearTimeout(timer);
+      try { master.disconnect(); } catch (e) {}
+    };
+  }
+
+  function playGasCountdownBeep(volumePercent, secLeft) {
+    var ctx = getGasAudioCtx();
+    if (!ctx || ctx.state !== 'running') return;
+    var vol = Math.max(0, Math.min(100, Number(volumePercent))) / 100;
+    if (!isFinite(vol) || vol <= 0) return;
+    var master = ctx.createGain();
+    master.gain.setValueAtTime(vol * 0.45, ctx.currentTime);
+    master.connect(ctx.destination);
+    gasScheduleNote(ctx, master, secLeft <= 3 ? 1174.66 : 880, ctx.currentTime + 0.01, 0.14, 'sine', 0.4);
+    setTimeout(function () { try { master.disconnect(); } catch (e) {} }, 250);
+  }
+
+  function previewGasAlarmTone(kind) {
+    var toneId = (el('iq-alarm-tone') && el('iq-alarm-tone').value) || 'bedug_masjid';
+    var vol = el('iq-alarm-volume') ? Number(el('iq-alarm-volume').value) : 85;
+    var dur = kind === 'azan'
+      ? Number((el('iq-azan-alarm-sec') && el('iq-azan-alarm-sec').value) || 12)
+      : Number((el('iq-iqomah-alarm-sec') && el('iq-iqomah-alarm-sec').value) || 6);
+    playGasAlarm(toneId, dur, vol, kind === 'iqomah');
+    showToast('Memutar uji alarm ' + (kind === 'azan' ? 'Azan' : 'Iqomah') + ' (' + dur + ' detik)...', 'info');
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* DASHBOARD                                                              */
+  /* ---------------------------------------------------------------------- */
+  function loadDashboard() {
+    gasCall('getDashboardData', APP.session.token)
+      .then(function (data) {
+        if (!data) return;
+        APP.officersCache = data.officers || APP.officersCache;
+        APP.dutiesCache = data.duties || [];
+        var cd = data.countdown || {};
+        if (cd.serverTimeMs) APP.serverOffsetMs = cd.serverTimeMs - Date.now();
+        APP.dashCountdown = cd.nextPrayer || null;
+
+        if (APP.dashCountdown) {
+          el('dash-next-prayer').textContent = APP.dashCountdown.prayer + ' • ' + (APP.dashCountdown.time || '');
+          var today = APP.dashCountdown.today || {};
+          el('dash-today-date').textContent = today.date || '';
+          el('dash-prayer-grid').innerHTML = ALL_PRAYERS.map(function (p) {
+            var isN = p === APP.dashCountdown.prayer;
+            return '<div class="prayer-mini-item' + (isN ? ' next' : '') + '">' +
+              '<div class="pm-l">' + escapeHtml(p) + '</div>' +
+              '<div class="pm-t font-mono">' + escapeHtml(today[p] || '--:--') + '</div>' +
+              '</div>';
+          }).join('');
+        }
+
+        if (data.canReadFinance && data.financeTotals) {
+          el('dash-balance').textContent = formatRupiah(data.financeTotals.endingBalance);
+          el('dash-income').textContent = formatRupiah(data.financeTotals.totalIncome);
+          el('dash-expense').textContent = formatRupiah(data.financeTotals.totalExpense);
+          el('dash-chart-wrap').classList.remove('hidden');
+          el('dash-finance-restricted').classList.add('hidden');
+          renderFundBarChart('dash-finance-chart', data.financeByFund || [], 'dashChart');
+        } else {
+          el('dash-balance').textContent = 'Terbatas';
+          el('dash-income').textContent = 'Terbatas';
+          el('dash-expense').textContent = 'Terbatas';
+          el('dash-chart-wrap').classList.add('hidden');
+          el('dash-finance-restricted').classList.remove('hidden');
+        }
+
+        var map = buildOfficerMap(APP.officersCache);
+        var approved = APP.dutiesCache.filter(function (d) { return d.approved; }).slice(0, 2);
+        el('dash-officers-list').innerHTML = approved.length
+          ? approved.map(function (d) {
+              var im = map[d.substituteImamId] || map[d.imamId];
+              var mz = map[d.muazinId];
+              return '<div style="padding:8px 0;border-bottom:1px solid #edf2ef;font-size:13px;">' +
+                '<strong>' + escapeHtml(d.date) + ' • ' + escapeHtml(d.category) + '</strong><br>' +
+                'Imam: ' + escapeHtml(im ? im.fullName : '-') + (d.substituteImamId ? ' (Pengganti)' : '') +
+                ' &bull; Muazin: ' + escapeHtml(mz ? mz.fullName : '-') +
+                '</div>';
+            }).join('')
+          : '<div class="empty-state">Belum ada jadwal petugas yang disetujui untuk TV.</div>';
+
+        var acts = data.activities || [];
+        el('dash-activities-list').innerHTML = acts.length
+          ? acts.slice(0, 3).map(function (a) {
+              return '<div style="padding:8px 0;border-bottom:1px solid #edf2ef;font-size:13px;">' +
+                '<strong>' + escapeHtml(a.title) + '</strong><br>' +
+                '<span style="color:#52635b;">' + escapeHtml(a.date) + ' • ' + escapeHtml(a.time || '') + ' • ' + escapeHtml(a.speaker || '-') + '</span>' +
+                '</div>';
+            }).join('')
+          : '<div class="empty-state">Belum ada agenda kegiatan.</div>';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* JADWAL SALAT                                                           */
+  /* ---------------------------------------------------------------------- */
+  function switchPrayerTab(tab) {
+    APP.prayerTab = tab;
+    var btns = document.querySelectorAll('[data-ptab]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', btns[i].getAttribute('data-ptab') === tab);
+    }
+    loadPrayerSchedule();
+  }
+
+  function loadPrayerSettingsForm() {
+    gasCall('getPrayerSettings')
+      .then(function (s) {
+        el('ps-lat').value = s.latitude;
+        el('ps-lon').value = s.longitude;
+        el('ps-tz').value = s.timezoneOffsetHours;
+        el('ps-method').value = s.method;
+        el('ps-asr').value = s.asrMethod;
+        el('ps-ihtiyat').value = s.ihtiyatMinutes;
+        el('ps-hijri-offset').value = s.hijriOffsetDays;
+        var c = s.corrections || {};
+        el('ps-c-imsak').value = c.Imsak || 0;
+        el('ps-c-subuh').value = c.Subuh || 0;
+        el('ps-c-syuruq').value = c.Syuruq || 0;
+        el('ps-c-zuhur').value = c.Zuhur || 0;
+        el('ps-c-asar').value = c.Asar || 0;
+        el('ps-c-magrib').value = c.Magrib || 0;
+        el('ps-c-isya').value = c.Isya || 0;
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function loadPrayerSchedule() {
+    var year = Number(el('prayer-year-input').value) || jakartaDateParts(Date.now()).year;
+    var month = Number(el('prayer-month-select').value) || jakartaDateParts(Date.now()).month;
+    var wrap = el('prayer-table-wrap');
+    wrap.innerHTML = '<div class="empty-state">Menghitung jadwal salat Muhammadiyah...</div>';
+
+    if (APP.prayerTab === 'yearly') {
+      var promises = [];
+      for (var m = 1; m <= 12; m++) promises.push(gasCall('getPrayerSchedule', year, m));
+      Promise.all(promises)
+        .then(function (months) {
+          var rows = months.map(function (list, i) {
+            var mid = list[14] || list[0] || {};
+            return '<tr><td><strong>' + escapeHtml(MONTH_NAMES[i]) + ' ' + year + '</strong></td>' +
+              ALL_PRAYERS.map(function (p) { return '<td class="num">' + escapeHtml(mid[p] || '-') + '</td>'; }).join('') +
+              '</tr>';
+          }).join('');
+          wrap.innerHTML = '<p style="font-size:12px;color:#52635b;margin:0 0 8px;">Menampilkan sampel tanggal 15 setiap bulan untuk tahun ' + year + '.</p>' +
+            '<table><thead><tr><th>Bulan</th>' + ALL_PRAYERS.map(function (p) { return '<th class="num">' + p + '</th>'; }).join('') + '</tr></thead><tbody>' + rows + '</tbody></table>';
+        })
+        .catch(function (err) { wrap.innerHTML = '<div class="empty-state">' + escapeHtml(err.message) + '</div>'; });
+      return;
+    }
+
+    gasCall('getPrayerSchedule', year, month)
+      .then(function (list) {
+        var todayIso = jakartaDateParts(Date.now() + APP.serverOffsetMs).isoDate;
+        var filtered = APP.prayerTab === 'daily'
+          ? list.filter(function (x) { return x.date === todayIso; })
+          : list;
+        if (!filtered.length) filtered = list.slice(0, 1);
+
+        var rows = filtered.map(function (r) {
+          var isToday = r.date === todayIso;
+          return '<tr' + (isToday ? ' style="background:#ecfdf5;font-weight:700;"' : '') + '>' +
+            '<td class="font-mono">' + escapeHtml(r.date) + (isToday ? ' (Hari Ini)' : '') + '</td>' +
+            ALL_PRAYERS.map(function (p) { return '<td class="num">' + escapeHtml(r[p]) + '</td>'; }).join('') +
+            '</tr>';
+        }).join('');
+
+        wrap.innerHTML = '<table><thead><tr><th>Tanggal</th>' +
+          ALL_PRAYERS.map(function (p) { return '<th class="num">' + p + '</th>'; }).join('') +
+          '</tr></thead><tbody>' + rows + '</tbody></table>';
+      })
+      .catch(function (err) { wrap.innerHTML = '<div class="empty-state">' + escapeHtml(err.message) + '</div>'; });
+  }
+
+  function handleSavePrayerSettings(e) {
+    e.preventDefault();
+    var method = el('ps-method').value;
+    var payload = {
+      latitude: Number(el('ps-lat').value),
+      longitude: Number(el('ps-lon').value),
+      timezoneOffsetHours: Number(el('ps-tz').value),
+      method: method,
+      fajrAngle: method === 'Kemenag' ? -20 : -18,
+      ishaAngle: -18,
+      asrMethod: el('ps-asr').value,
+      ihtiyatMinutes: Number(el('ps-ihtiyat').value),
+      hijriOffsetDays: Number(el('ps-hijri-offset').value),
+      corrections: {
+        Imsak: Number(el('ps-c-imsak').value) || 0,
+        Subuh: Number(el('ps-c-subuh').value) || 0,
+        Syuruq: Number(el('ps-c-syuruq').value) || 0,
+        Zuhur: Number(el('ps-c-zuhur').value) || 0,
+        Asar: Number(el('ps-c-asar').value) || 0,
+        Magrib: Number(el('ps-c-magrib').value) || 0,
+        Isya: Number(el('ps-c-isya').value) || 0
+      }
+    };
+    gasCall('savePrayerSettings', APP.session.token, payload)
+      .then(function () {
+        showToast('Pengaturan jadwal salat disimpan.', 'ok');
+        loadPrayerSchedule();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* KONTROL AZAN & IQOMAH                                                  */
+  /* ---------------------------------------------------------------------- */
+  function loadIqomahPanel() {
+    gasCall('getIqomahSettings')
+      .then(function (iq) {
+        el('iq-subuh').value = iq.subuh;
+        el('iq-zuhur').value = iq.zuhur;
+        el('iq-asar').value = iq.asar;
+        el('iq-magrib').value = iq.magrib;
+        el('iq-isya').value = iq.isya;
+        el('iq-azan-sec').value = iq.azanDurationSec;
+        el('iq-sholat-sec').value = iq.prayerScreenDurationSec;
+        el('iq-alarm-tone').value = iq.alarmTone || 'bedug_masjid';
+        el('iq-azan-alarm-sec').value = iq.azanAlarmDurationSec || 12;
+        el('iq-iqomah-alarm-sec').value = iq.iqomahAlarmDurationSec || 6;
+        el('iq-alarm-volume').value = (iq.alarmVolume === 0 || isFinite(Number(iq.alarmVolume))) ? iq.alarmVolume : 85;
+        el('iq-alarm-enabled').checked = iq.alarmEnabled !== false;
+        el('iq-countdown-beep').checked = iq.iqomahCountdownBeep !== false;
+        el('iq-blank-sholat').checked = iq.blankScreenDuringSholat !== false;
+        el('iq-current-status').textContent = iq.manualOverrideMode && iq.manualOverrideMode !== 'auto'
+          ? 'Status TV: Override Manual → ' + iq.manualOverrideMode + ' (' + (iq.manualOverridePrayer || '') + ')'
+          : 'Status TV: Mode Otomatis (sesuai jadwal salat)';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleSaveIqomahSettings(e) {
+    e.preventDefault();
+    var payload = {
+      subuh: Number(el('iq-subuh').value),
+      zuhur: Number(el('iq-zuhur').value),
+      asar: Number(el('iq-asar').value),
+      magrib: Number(el('iq-magrib').value),
+      isya: Number(el('iq-isya').value),
+      azanDurationSec: Number(el('iq-azan-sec').value),
+      prayerScreenDurationSec: Number(el('iq-sholat-sec').value),
+      alarmTone: el('iq-alarm-tone').value,
+      azanAlarmDurationSec: Number(el('iq-azan-alarm-sec').value),
+      iqomahAlarmDurationSec: Number(el('iq-iqomah-alarm-sec').value),
+      alarmVolume: Number(el('iq-alarm-volume').value),
+      alarmEnabled: el('iq-alarm-enabled').checked,
+      iqomahCountdownBeep: el('iq-countdown-beep').checked,
+      blankScreenDuringSholat: el('iq-blank-sholat').checked,
+      autoTransition: true
+    };
+    gasCall('saveIqomahSettings', APP.session.token, payload)
+      .then(function () {
+        showToast('Jeda azan, iqomah & nada alarm berhasil disimpan.', 'ok');
+        loadIqomahPanel();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function triggerIqomahOverride(mode) {
+    var prayer = el('iq-ov-prayer').value;
+    var dur = Number(el('iq-ov-duration').value) || 300;
+    gasCall('setIqomahOverride', APP.session.token, mode, prayer, dur)
+      .then(function () {
+        showToast(mode === 'auto' ? 'Layar TV kembali ke mode otomatis.' : 'Override TV aktif: ' + mode + ' (' + prayer + ').', 'ok');
+        loadIqomahPanel();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* IMAM & PETUGAS                                                         */
+  /* ---------------------------------------------------------------------- */
+  function loadOfficers() {
+    gasCall('getImamList')
+      .then(function (data) {
+        APP.officersCache = data || { imam: [], muazin: [], khateeb: [], speakers: [] };
+        renderOfficersTable();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function renderOfficersTable() {
+    var filter = el('officer-filter').value;
+    var all = [];
+    (APP.officersCache.imam || []).forEach(function (o) { all.push({ type: 'Imam', data: o }); });
+    (APP.officersCache.muazin || []).forEach(function (o) { all.push({ type: 'Muazin', data: o }); });
+    (APP.officersCache.khateeb || []).forEach(function (o) { all.push({ type: 'Khatib', data: o }); });
+    (APP.officersCache.speakers || []).forEach(function (o) { all.push({ type: 'Penceramah', data: o }); });
+
+    var rows = all.filter(function (x) { return filter === 'ALL' || x.type === filter; });
+    el('officers-tbody').innerHTML = rows.length
+      ? rows.map(function (item) {
+          var o = item.data;
+          return '<tr>' +
+            '<td><strong>' + escapeHtml(item.type) + '</strong></td>' +
+            '<td>' + escapeHtml(o.fullName) + '</td>' +
+            '<td>' + escapeHtml(o.title || '-') + '</td>' +
+            '<td class="font-mono">' + escapeHtml(o.phone || '-') + '</td>' +
+            '<td>' + escapeHtml(o.specialization || '-') + '</td>' +
+            '<td><span class="status-text ' + (o.status === 'Aktif' ? 'st-ok' : 'st-warn') + '">' + escapeHtml(o.status || 'Aktif') + '</span></td>' +
+            '<td><div class="flex-row">' +
+            '<button type="button" class="btn btn-outline btn-sm" onclick="editOfficer(\'' + escapeHtml(item.type) + '\',\'' + escapeHtml(o.id) + '\')">Edit</button>' +
+            '<button type="button" class="btn btn-danger btn-sm" onclick="removeOfficer(\'' + escapeHtml(item.type) + '\',\'' + escapeHtml(o.id) + '\')">Hapus</button>' +
+            '</div></td></tr>';
+        }).join('')
+      : '<tr><td colspan="7" class="empty-state">Belum ada data petugas.</td></tr>';
+  }
+
+  function editOfficer(type, id) {
+    var key = { Imam: 'imam', Muazin: 'muazin', Khatib: 'khateeb', Penceramah: 'speakers' }[type];
+    var list = APP.officersCache[key] || [];
+    var o = list.filter(function (x) { return x.id === id; })[0];
+    if (!o) return;
+    el('of-id').value = o.id;
+    el('of-type').value = type;
+    el('of-name').value = o.fullName || '';
+    el('of-title').value = o.title || '';
+    el('of-phone').value = o.phone || '';
+    el('of-spec').value = o.specialization || '';
+    el('of-status').value = o.status || 'Aktif';
+    el('officer-form-title').textContent = 'Edit Petugas: ' + o.fullName;
+  }
+
+  function resetOfficerForm() {
+    el('officer-form').reset();
+    el('of-id').value = '';
+    el('officer-form-title').textContent = 'Tambah / Edit Petugas';
+  }
+
+  function handleSaveOfficer(e) {
+    e.preventDefault();
+    var type = el('of-type').value;
+    var payload = {
+      id: el('of-id').value || '',
+      fullName: el('of-name').value.trim(),
+      title: el('of-title').value.trim(),
+      phone: el('of-phone').value.trim(),
+      specialization: el('of-spec').value.trim(),
+      status: el('of-status').value
+    };
+    gasCall('saveOfficer', APP.session.token, type, payload)
+      .then(function () {
+        showToast('Data petugas disimpan.', 'ok');
+        resetOfficerForm();
+        loadOfficers();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function removeOfficer(type, id) {
+    gasCall('deleteOfficer', APP.session.token, type, id)
+      .then(function () {
+        showToast('Petugas dihapus.', 'info');
+        loadOfficers();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* JADWAL TUGAS & IMAM PENGGANTI                                          */
+  /* ---------------------------------------------------------------------- */
+  function loadDutyPanel() {
+    Promise.all([gasCall('getImamList'), gasCall('getDutySchedule')])
+      .then(function (res) {
+        APP.officersCache = res[0] || APP.officersCache;
+        APP.dutiesCache = res[1] || [];
+        populateDutySelects();
+        renderDutyTable();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function populateDutySelects() {
+    var imOpts = (APP.officersCache.imam || []).map(function (o) {
+      return '<option value="' + escapeHtml(o.id) + '">' + escapeHtml(o.fullName) + '</option>';
+    }).join('');
+    el('du-imam').innerHTML = '<option value="">-- Pilih Imam --</option>' + imOpts;
+    el('du-sub').innerHTML = '<option value="">Tidak ada pengganti</option>' + imOpts;
+    el('du-muazin').innerHTML = '<option value="">-- Pilih Muazin --</option>' +
+      (APP.officersCache.muazin || []).map(function (o) { return '<option value="' + escapeHtml(o.id) + '">' + escapeHtml(o.fullName) + '</option>'; }).join('');
+    el('du-khatib').innerHTML = '<option value="">-- Pilih Khatib --</option>' +
+      (APP.officersCache.khateeb || []).map(function (o) { return '<option value="' + escapeHtml(o.id) + '">' + escapeHtml(o.fullName) + '</option>'; }).join('');
+  }
+
+  function renderDutyTable() {
+    var map = buildOfficerMap(APP.officersCache);
+    el('duty-tbody').innerHTML = APP.dutiesCache.length
+      ? APP.dutiesCache.map(function (d) {
+          var im = map[d.imamId];
+          var sub = map[d.substituteImamId];
+          var mz = map[d.muazinId];
+          var kh = map[d.khateebId];
+          return '<tr>' +
+            '<td class="font-mono">' + escapeHtml(d.date) + '</td>' +
+            '<td>' + escapeHtml(d.category) + '</td>' +
+            '<td>' + escapeHtml(d.prayerOrSession) + '</td>' +
+            '<td>' + escapeHtml(im ? im.fullName : '-') + (sub ? '<br><span class="status-text st-warn">Pengganti: ' + escapeHtml(sub.fullName) + '</span>' : '') + '</td>' +
+            '<td>' + escapeHtml(mz ? mz.fullName : '-') + '</td>' +
+            '<td>' + escapeHtml(kh ? kh.fullName : '-') + '</td>' +
+            '<td>' + escapeHtml(d.attendanceStatus || 'Dijadwalkan') + '</td>' +
+            '<td><span class="status-text ' + (d.approved ? 'st-ok' : 'st-warn') + '">' + (d.approved ? 'Tayang TV' : 'Draft') + '</span></td>' +
+            '<td><button type="button" class="btn btn-outline btn-sm" onclick="editDuty(\'' + escapeHtml(d.id) + '\')">Edit</button></td>' +
+            '</tr>';
+        }).join('')
+      : '<tr><td colspan="9" class="empty-state">Belum ada jadwal tugas.</td></tr>';
+  }
+
+  function editDuty(id) {
+    var d = APP.dutiesCache.filter(function (x) { return x.id === id; })[0];
+    if (!d) return;
+    el('du-id').value = d.id;
+    el('du-date').value = d.date;
+    el('du-category').value = d.category;
+    el('du-session').value = d.prayerOrSession;
+    el('du-imam').value = d.imamId || '';
+    el('du-sub').value = d.substituteImamId || '';
+    el('du-muazin').value = d.muazinId || '';
+    el('du-khatib').value = d.khateebId || '';
+    el('du-att').value = d.attendanceStatus || 'Dijadwalkan';
+    el('du-approved').checked = !!d.approved;
+  }
+
+  function resetDutyForm() {
+    el('duty-form').reset();
+    el('du-id').value = '';
+    el('du-approved').checked = true;
+    initDefaultFormDates();
+  }
+
+  function handleSaveDuty(e) {
+    e.preventDefault();
+    var payload = {
+      id: el('du-id').value || '',
+      date: el('du-date').value,
+      category: el('du-category').value,
+      prayerOrSession: el('du-session').value.trim(),
+      imamId: el('du-imam').value,
+      substituteImamId: el('du-sub').value,
+      muazinId: el('du-muazin').value,
+      khateebId: el('du-khatib').value,
+      attendanceStatus: el('du-att').value,
+      approved: el('du-approved').checked
+    };
+    gasCall('saveDutySchedule', APP.session.token, payload)
+      .then(function () {
+        showToast('Jadwal tugas berhasil disimpan.', 'ok');
+        resetDutyForm();
+        loadDutyPanel();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* KALENDER HIJRIAH & HARI BESAR                                          */
+  /* ---------------------------------------------------------------------- */
+  function loadHijri() {
+    var y = Number(el('hijri-year-input').value) || jakartaDateParts(Date.now()).year;
+    var m = Number(el('hijri-month-select').value) || jakartaDateParts(Date.now()).month;
+    var todayIso = jakartaDateParts(Date.now() + APP.serverOffsetMs).isoDate;
+
+    Promise.all([gasCall('getHijriCalendar', y, m), gasCall('getIslamicEvents')])
+      .then(function (res) {
+        var days = res[0] || [];
+        var events = res[1] || [];
+        APP.eventsCache = events;
+        var lead = days.length ? days[0].weekdayIndex : 0;
+        var cells = '';
+        for (var i = 0; i < lead; i++) cells += '<div class="cal-cell empty"></div>';
+        days.forEach(function (d) {
+          var dayNum = Number(d.gregorianDate.slice(8, 10));
+          var isToday = d.gregorianDate === todayIso;
+          var sunnahHtml = (d.sunnahFasting || []).map(function (s) {
+            return '<div class="cal-sunnah">' + escapeHtml(s) + '</div>';
+          }).join('');
+          cells += '<div class="cal-cell' + (isToday ? ' today' : '') + '">' +
+            '<div><div class="cal-g">' + dayNum + '</div>' +
+            '<div class="cal-h">' + d.hijri.day + ' ' + escapeHtml(d.hijri.monthName) + '</div></div>' +
+            '<div>' + sunnahHtml + '</div></div>';
+        });
+        el('hijri-grid').innerHTML = cells;
+
+        el('events-tbody').innerHTML = events.map(function (ev) {
+          return '<tr>' +
+            '<td><strong>' + escapeHtml(ev.title) + '</strong><br><span style="font-size:12px;color:#52635b;">' + escapeHtml(ev.description || '') + '</span></td>' +
+            '<td>' + escapeHtml(ev.hijriDateLabel) + '</td>' +
+            '<td class="font-mono">' + escapeHtml(ev.estimatedGregorianDate || '-') + '</td>' +
+            '<td>' + escapeHtml(ev.category || '') + '</td>' +
+            '<td><span class="status-text ' + (ev.verifiedOfficial ? 'st-ok' : 'st-warn') + '">' + (ev.verifiedOfficial ? 'Terverifikasi' : 'Perkiraan') + '</span></td>' +
+            '<td>' + (hasPerm('hijri')
+              ? '<button type="button" class="btn btn-outline btn-sm" onclick="handleToggleEventVerified(\'' + escapeHtml(ev.id) + '\')">' + (ev.verifiedOfficial ? 'Batalkan' : 'Verifikasi') + '</button>'
+              : '-') + '</td></tr>';
+        }).join('');
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleToggleEventVerified(id) {
+    gasCall('toggleIslamicEventVerified', APP.session.token, id)
+      .then(function () {
+        showToast('Status verifikasi hari besar diperbarui.', 'ok');
+        loadHijri();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* KEUANGAN MULTI-DANA                                                    */
+  /* ---------------------------------------------------------------------- */
+  function updateFinanceCategoryOptions() {
+    var kind = el('fx-kind') ? el('fx-kind').value : 'income';
+    var opts = kind === 'expense'
+      ? ['Listrik', 'Air', 'Kebersihan', 'Pemeliharaan', 'Honor Petugas', 'Kajian', 'Sosial', 'Lainnya']
+      : ['Infak Harian', 'Infak Jumat', 'Sedekah', 'Zakat Fitrah', 'Zakat Mal', 'Wakaf', 'Donasi Kajian', 'Lainnya'];
+    if (el('fx-category')) {
+      el('fx-category').innerHTML = opts.map(function (c) { return '<option value="' + c + '">' + c + '</option>'; }).join('');
+    }
+  }
+
+  function loadFinance() {
+    gasCall('getFinancialReport', APP.session.token)
+      .then(function (data) {
+        APP.finCache = data;
+        renderFinanceSection();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function renderFinanceSection() {
+    var data = APP.finCache;
+    if (!data) return;
+    var fundFilter = el('fin-filter-fund').value;
+    var funds = (data.byFund || []).filter(function (f) { return fundFilter === 'ALL' || f.fund === fundFilter; });
+
+    var tOpen = funds.reduce(function (a, b) { return a + (b.openingBalance || 0); }, 0);
+    var tInc = funds.reduce(function (a, b) { return a + (b.totalIncome || 0); }, 0);
+    var tExp = funds.reduce(function (a, b) { return a + (b.totalExpense || 0); }, 0);
+    var tEnd = funds.reduce(function (a, b) { return a + (b.endingBalance || 0); }, 0);
+
+    el('fin-open').textContent = formatRupiah(tOpen);
+    el('fin-inc').textContent = formatRupiah(tInc);
+    el('fin-exp').textContent = formatRupiah(tExp);
+    el('fin-end').textContent = formatRupiah(tEnd);
+
+    el('fin-fund-tbody').innerHTML = (data.byFund || []).map(function (f) {
+      return '<tr><td><strong>' + escapeHtml(f.fund) + '</strong></td>' +
+        '<td class="num">' + formatRupiah(f.openingBalance) + '</td>' +
+        '<td class="num" style="color:var(--emerald);">' + formatRupiah(f.totalIncome) + '</td>' +
+        '<td class="num" style="color:var(--danger);">' + formatRupiah(f.totalExpense) + '</td>' +
+        '<td class="num"><strong>' + formatRupiah(f.endingBalance) + '</strong></td></tr>';
+    }).join('');
+
+    renderFundBarChart('fin-bar-chart', data.byFund || [], 'finChart');
+
+    var txs = [];
+    (data.income || []).forEach(function (r) { txs.push({ kind: 'income', data: r }); });
+    (data.expenses || []).forEach(function (r) { txs.push({ kind: 'expense', data: r }); });
+    txs = txs.filter(function (x) { return fundFilter === 'ALL' || x.data.fund === fundFilter; });
+    txs.sort(function (a, b) { return String(b.data.date || '').localeCompare(String(a.data.date || '')); });
+
+    var canVerify = hasPerm('finance_verify');
+    el('fin-tx-tbody').innerHTML = txs.length
+      ? txs.map(function (item) {
+          var r = item.data;
+          var isInc = item.kind === 'income';
+          var stClass = r.status === 'Terverifikasi' ? 'st-ok' : (r.status === 'Ditolak' ? 'st-err' : 'st-warn');
+          return '<tr>' +
+            '<td class="font-mono">' + escapeHtml(r.date) + '</td>' +
+            '<td><span class="status-text ' + (isInc ? 'st-ok' : 'st-err') + '">' + (isInc ? 'Masuk' : 'Keluar') + '</span></td>' +
+            '<td>' + escapeHtml(r.fund) + '</td>' +
+            '<td>' + escapeHtml(r.category) + '</td>' +
+            '<td>' + escapeHtml(r.description) + (r.receiptRef ? '<br><span class="font-mono" style="font-size:11px;color:#64748b;">Bukti: ' + escapeHtml(r.receiptRef) + '</span>' : '') + '</td>' +
+            '<td class="num" style="color:' + (isInc ? 'var(--emerald)' : 'var(--danger)') + ';">' + formatRupiah(r.amount) + '</td>' +
+            '<td><span class="status-text ' + stClass + '">' + escapeHtml(r.status || 'Menunggu') + '</span></td>' +
+            '<td class="no-print">' + (canVerify && r.status === 'Menunggu'
+              ? '<div class="flex-row">' +
+                '<button type="button" class="btn btn-primary btn-sm" onclick="handleVerifyTx(\'' + item.kind + '\',\'' + escapeHtml(r.id) + '\',\'Terverifikasi\')">Setujui</button>' +
+                '<button type="button" class="btn btn-danger btn-sm" onclick="handleVerifyTx(\'' + item.kind + '\',\'' + escapeHtml(r.id) + '\',\'Ditolak\')">Tolak</button>' +
+                '</div>'
+              : '<span style="font-size:11.5px;color:#64748b;">' + escapeHtml(r.verifiedBy || '-') + '</span>') +
+            '</td></tr>';
+        }).join('')
+      : '<tr><td colspan="8" class="empty-state">Belum ada transaksi untuk filter ini.</td></tr>';
+  }
+
+  function renderFundBarChart(canvasId, byFund, refKey) {
+    if (typeof Chart === 'undefined' || !el(canvasId)) return;
+    if (APP[refKey]) { APP[refKey].destroy(); APP[refKey] = null; }
+    APP[refKey] = new Chart(el(canvasId).getContext('2d'), {
+      type: 'bar',
+      data: {
+        labels: byFund.map(function (f) { return f.fund; }),
+        datasets: [
+          {
+            label: 'Pemasukan',
+            data: byFund.map(function (f) { return f.totalIncome; }),
+            backgroundColor: '#047857',
+            borderRadius: 6
+          },
+          {
+            label: 'Pengeluaran',
+            data: byFund.map(function (f) { return f.totalExpense; }),
+            backgroundColor: '#c59b27',
+            borderRadius: 6
+          }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom' } },
+        scales: { y: { beginAtZero: true } }
+      }
+    });
+  }
+
+  function handleSaveTransaction(e) {
+    e.preventDefault();
+    var kind = el('fx-kind').value;
+    var payload = {
+      date: el('fx-date').value,
+      category: el('fx-category').value,
+      fund: el('fx-fund').value,
+      amount: Number(el('fx-amount').value),
+      receiptRef: el('fx-receipt').value.trim(),
+      description: el('fx-desc').value.trim()
+    };
+    if (!payload.amount || payload.amount <= 0) {
+      showToast('Nominal transaksi harus lebih dari Rp 0.', 'err');
+      return;
+    }
+    var fn = kind === 'expense' ? 'saveExpense' : 'saveIncome';
+    gasCall(fn, APP.session.token, payload)
+      .then(function () {
+        showToast('Transaksi disimpan dengan status Menunggu verifikasi.', 'ok');
+        el('finance-form').reset();
+        initDefaultFormDates();
+        updateFinanceCategoryOptions();
+        loadFinance();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleVerifyTx(kind, id, status) {
+    gasCall('verifyTransaction', APP.session.token, kind, id, status)
+      .then(function () {
+        showToast('Transaksi diubah menjadi ' + status + '.', 'ok');
+        loadFinance();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleExportCsv() {
+    gasCall('exportReport', APP.session.token)
+      .then(function (res) {
+        if (!res || !res.csv) return;
+        var blob = new Blob([res.csv], { type: 'text/csv;charset=utf-8;' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = res.filename || 'Laporan_Keuangan.csv';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast('File CSV berhasil diunduh.', 'ok');
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* KEGIATAN & PENGUMUMAN                                                  */
+  /* ---------------------------------------------------------------------- */
+  function loadActivities() {
+    gasCall('getActivities')
+      .then(function (list) {
+        APP.activitiesCache = list || [];
+        el('activities-tbody').innerHTML = APP.activitiesCache.length
+          ? APP.activitiesCache.map(function (a) {
+              return '<tr>' +
+                '<td class="font-mono">' + escapeHtml(a.date) + '<br><span style="font-size:11.5px;color:#52635b;">' + escapeHtml(a.time || '') + '</span></td>' +
+                '<td><strong>' + escapeHtml(a.title) + '</strong><br><span style="font-size:12px;color:#52635b;">' + escapeHtml(a.category || '') + '</span></td>' +
+                '<td>' + escapeHtml(a.speaker || '-') + '</td>' +
+                '<td>' + escapeHtml(a.location || '-') + '</td>' +
+                '<td><span class="status-text st-info">' + escapeHtml(a.status || 'Terjadwal') + '</span></td>' +
+                '<td><div class="flex-row">' +
+                '<button type="button" class="btn btn-outline btn-sm" onclick="editActivity(\'' + escapeHtml(a.id) + '\')">Edit</button>' +
+                '<button type="button" class="btn btn-danger btn-sm" onclick="removeActivity(\'' + escapeHtml(a.id) + '\')">Hapus</button>' +
+                '</div></td></tr>';
+            }).join('')
+          : '<tr><td colspan="6" class="empty-state">Belum ada kegiatan terdaftar.</td></tr>';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function editActivity(id) {
+    var a = APP.activitiesCache.filter(function (x) { return x.id === id; })[0];
+    if (!a) return;
+    el('ac-id').value = a.id;
+    el('ac-title').value = a.title || '';
+    el('ac-category').value = a.category || '';
+    el('ac-date').value = a.date || '';
+    el('ac-time').value = a.time || '';
+    el('ac-speaker').value = a.speaker || '';
+    el('ac-location').value = a.location || '';
+    el('ac-status').value = a.status || 'Terjadwal';
+    el('ac-desc').value = a.description || '';
+  }
+
+  function resetActivityForm() { el('activity-form').reset(); el('ac-id').value = ''; initDefaultFormDates(); }
+
+  function handleSaveActivity(e) {
+    e.preventDefault();
+    var payload = {
+      id: el('ac-id').value || '',
+      title: el('ac-title').value.trim(),
+      category: el('ac-category').value.trim(),
+      date: el('ac-date').value,
+      time: el('ac-time').value.trim(),
+      speaker: el('ac-speaker').value.trim(),
+      location: el('ac-location').value.trim(),
+      status: el('ac-status').value,
+      description: el('ac-desc').value.trim()
+    };
+    gasCall('saveActivity', APP.session.token, payload)
+      .then(function () {
+        showToast('Kegiatan disimpan.', 'ok');
+        resetActivityForm();
+        loadActivities();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function removeActivity(id) {
+    gasCall('deleteActivity', APP.session.token, id)
+      .then(function () { showToast('Kegiatan dihapus.', 'info'); loadActivities(); })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function loadAnnouncements() {
+    gasCall('getAnnouncements')
+      .then(function (list) {
+        APP.announcementsCache = list || [];
+        el('announcements-tbody').innerHTML = APP.announcementsCache.length
+          ? APP.announcementsCache.map(function (a) {
+              return '<tr>' +
+                '<td><strong>' + escapeHtml(a.title) + '</strong><br><span style="font-size:12px;color:#52635b;">' + escapeHtml(a.content) + '</span></td>' +
+                '<td>' + escapeHtml(a.category) + '</td>' +
+                '<td><span class="status-text ' + (a.priority === 'Tinggi' ? 'st-err' : 'st-info') + '">' + escapeHtml(a.priority) + '</span></td>' +
+                '<td class="font-mono" style="font-size:12px;">' + escapeHtml(a.startDate) + ' s/d ' + escapeHtml(a.endDate) + '</td>' +
+                '<td><span class="status-text ' + (a.active ? 'st-ok' : 'st-warn') + '">' + (a.active ? 'Aktif' : 'Nonaktif') + '</span></td>' +
+                '<td><div class="flex-row">' +
+                '<button type="button" class="btn btn-outline btn-sm" onclick="editAnnouncement(\'' + escapeHtml(a.id) + '\')">Edit</button>' +
+                '<button type="button" class="btn btn-danger btn-sm" onclick="removeAnnouncement(\'' + escapeHtml(a.id) + '\')">Hapus</button>' +
+                '</div></td></tr>';
+            }).join('')
+          : '<tr><td colspan="6" class="empty-state">Belum ada pengumuman.</td></tr>';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function editAnnouncement(id) {
+    var a = APP.announcementsCache.filter(function (x) { return x.id === id; })[0];
+    if (!a) return;
+    el('an-id').value = a.id;
+    el('an-title').value = a.title || '';
+    el('an-category').value = a.category || 'Running Text';
+    el('an-priority').value = a.priority || 'Sedang';
+    el('an-start').value = a.startDate || '';
+    el('an-end').value = a.endDate || '';
+    el('an-content').value = a.content || '';
+    el('an-active').checked = !!a.active;
+  }
+
+  function resetAnnouncementForm() {
+    el('announcement-form').reset();
+    el('an-id').value = '';
+    el('an-active').checked = true;
+    initDefaultFormDates();
+  }
+
+  function handleSaveAnnouncement(e) {
+    e.preventDefault();
+    var payload = {
+      id: el('an-id').value || '',
+      title: el('an-title').value.trim(),
+      category: el('an-category').value,
+      priority: el('an-priority').value,
+      startDate: el('an-start').value,
+      endDate: el('an-end').value,
+      content: el('an-content').value.trim(),
+      active: el('an-active').checked
+    };
+    gasCall('saveAnnouncement', APP.session.token, payload)
+      .then(function () {
+        showToast('Pengumuman disimpan & dikirim ke TV.', 'ok');
+        resetAnnouncementForm();
+        loadAnnouncements();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function removeAnnouncement(id) {
+    gasCall('deleteAnnouncement', APP.session.token, id)
+      .then(function () { showToast('Pengumuman dihapus.', 'info'); loadAnnouncements(); })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* INVENTARIS, PEMELIHARAAN, DOKUMEN & AUDIT                              */
+  /* ---------------------------------------------------------------------- */
+  function loadInventory() {
+    gasCall('getInventory', APP.session.token)
+      .then(function (list) {
+        el('inventory-tbody').innerHTML = (list || []).length
+          ? list.map(function (r) {
+              return '<tr><td class="font-mono">' + escapeHtml(r.itemCode) + '</td>' +
+                '<td><strong>' + escapeHtml(r.name) + '</strong></td>' +
+                '<td>' + escapeHtml(r.category) + '</td>' +
+                '<td class="num">' + escapeHtml(r.quantity) + ' ' + escapeHtml(r.unit || '') + '</td>' +
+                '<td><span class="status-text ' + (r.condition === 'Baik' ? 'st-ok' : 'st-warn') + '">' + escapeHtml(r.condition) + '</span></td>' +
+                '<td>' + escapeHtml(r.location) + '</td></tr>';
+            }).join('')
+          : '<tr><td colspan="6" class="empty-state">Belum ada data inventaris.</td></tr>';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleSaveInventory(e) {
+    e.preventDefault();
+    gasCall('saveInventory', APP.session.token, {
+      id: el('in-id').value || '',
+      itemCode: el('in-code').value.trim(),
+      name: el('in-name').value.trim(),
+      category: el('in-cat').value.trim(),
+      quantity: Number(el('in-qty').value),
+      unit: el('in-unit').value.trim(),
+      condition: el('in-cond').value,
+      location: el('in-loc').value.trim()
+    }).then(function () {
+      showToast('Inventaris disimpan.', 'ok');
+      el('inventory-form').reset();
+      loadInventory();
+    }).catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function loadMaintenance() {
+    gasCall('getMaintenance', APP.session.token)
+      .then(function (list) {
+        el('maintenance-tbody').innerHTML = (list || []).length
+          ? list.map(function (r) {
+              return '<tr><td class="font-mono">' + escapeHtml(r.date) + '</td>' +
+                '<td><strong>' + escapeHtml(r.title) + '</strong><br><span style="font-size:12px;color:#52635b;">' + escapeHtml(r.notes || '') + '</span></td>' +
+                '<td>' + escapeHtml(r.assetName || '-') + '</td>' +
+                '<td>' + escapeHtml(r.vendorOrPic || '-') + '</td>' +
+                '<td class="num">' + formatRupiah(r.cost) + '</td>' +
+                '<td><span class="status-text st-info">' + escapeHtml(r.status) + '</span></td></tr>';
+            }).join('')
+          : '<tr><td colspan="6" class="empty-state">Belum ada jadwal pemeliharaan.</td></tr>';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleSaveMaintenance(e) {
+    e.preventDefault();
+    gasCall('saveMaintenance', APP.session.token, {
+      id: el('mn-id').value || '',
+      title: el('mn-title').value.trim(),
+      assetName: el('mn-asset').value.trim(),
+      date: el('mn-date').value,
+      cost: Number(el('mn-cost').value) || 0,
+      vendorOrPic: el('mn-vendor').value.trim(),
+      status: el('mn-status').value,
+      notes: el('mn-notes').value.trim()
+    }).then(function () {
+      showToast('Jadwal pemeliharaan disimpan.', 'ok');
+      el('maintenance-form').reset();
+      initDefaultFormDates();
+      loadMaintenance();
+    }).catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function loadDocuments() {
+    gasCall('getDocuments', APP.session.token)
+      .then(function (list) {
+        el('documents-tbody').innerHTML = (list || []).length
+          ? list.map(function (r) {
+              var linkHtml = r.driveUrl
+                ? '<br><a href="' + escapeHtml(r.driveUrl) + '" target="_blank" rel="noopener noreferrer" style="color:var(--emerald);font-size:12px;">Lihat Lampiran</a>'
+                : '';
+              return '<tr><td class="font-mono">' + escapeHtml(r.date) + '</td>' +
+                '<td class="font-mono">' + escapeHtml(r.docNumber) + '</td>' +
+                '<td>' + escapeHtml(r.kind) + '</td>' +
+                '<td><strong>' + escapeHtml(r.subject) + '</strong>' + linkHtml + '</td>' +
+                '<td>' + escapeHtml(r.counterparty || '-') + '</td>' +
+                '<td><span class="status-text st-info">' + escapeHtml(r.status) + '</span></td></tr>';
+            }).join('')
+          : '<tr><td colspan="6" class="empty-state">Belum ada dokumen tersimpan.</td></tr>';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleSaveDocument(e) {
+    e.preventDefault();
+    gasCall('saveDocument', APP.session.token, {
+      id: el('dc-id').value || '',
+      docNumber: el('dc-num').value.trim(),
+      kind: el('dc-kind').value,
+      date: el('dc-date').value,
+      subject: el('dc-subject').value.trim(),
+      counterparty: el('dc-party').value.trim(),
+      driveUrl: el('dc-url').value.trim()
+    }).then(function () {
+      showToast('Dokumen berhasil diarsipkan.', 'ok');
+      el('document-form').reset();
+      initDefaultFormDates();
+      loadDocuments();
+    }).catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function loadAuditLogs() {
+    gasCall('getAuditLogs', APP.session.token)
+      .then(function (list) {
+        el('audit-tbody').innerHTML = (list || []).length
+          ? list.map(function (r) {
+              return '<tr><td class="font-mono" style="font-size:11.5px;">' + escapeHtml(String(r.timestamp || '').slice(0, 19).replace('T', ' ')) + '</td>' +
+                '<td>' + escapeHtml(r.user) + '</td>' +
+                '<td>' + escapeHtml(r.role) + '</td>' +
+                '<td>' + escapeHtml(r.module) + '</td>' +
+                '<td><strong>' + escapeHtml(r.action) + '</strong></td>' +
+                '<td>' + escapeHtml(r.detail) + '</td></tr>';
+            }).join('')
+          : '<tr><td colspan="6" class="empty-state">Belum ada log aktivitas.</td></tr>';
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* PENGATURAN MASJID & TV                                                 */
+  /* ---------------------------------------------------------------------- */
+  function renderTvThemeGrid(activeId) {
+    var grid = el('tv-theme-grid');
+    if (!grid) return;
+    grid.innerHTML = TV_THEME_LIST.map(function (t) {
+      var active = t.id === activeId;
+      var ink = t.light ? '#0f172a' : '#ffffff';
+      var barBase = t.light ? 'rgba(15,23,42,0.16)' : 'rgba(255,255,255,0.22)';
+      return '<button type="button" class="tv-theme-swatch' + (active ? ' active' : '') + '" data-theme-id="' + t.id + '" onclick="selectTvTheme(\'' + t.id + '\')">' +
+        '<div class="tv-theme-preview" style="background:' + t.bg + ';">' +
+        '<div class="tv-theme-preview-clock" style="color:' + ink + ';">12:04</div>' +
+        '<div class="tv-theme-preview-bars">' +
+        '<span style="background:' + barBase + ';"></span>' +
+        '<span style="background:' + barBase + ';"></span>' +
+        '<span style="background:' + t.tile + ';outline:1px solid ' + t.accent + ';"></span>' +
+        '<span style="background:' + barBase + ';"></span>' +
+        '<span style="background:' + barBase + ';"></span>' +
+        '</div></div>' +
+        '<div class="tv-theme-name">' + escapeHtml(t.name) + '</div>' +
+        '<div class="tv-theme-desc">' + escapeHtml(t.desc) + '</div>' +
+        '</button>';
+    }).join('');
+  }
+
+  function highlightTvThemeSwatch(themeId) {
+    var nodes = document.querySelectorAll('#tv-theme-grid .tv-theme-swatch');
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].classList.toggle('active', nodes[i].getAttribute('data-theme-id') === themeId);
+    }
+  }
+
+  function selectTvTheme(themeId) {
+    if (el('st-theme')) el('st-theme').value = themeId;
+    highlightTvThemeSwatch(themeId);
+  }
+
+  function loadSettingsPanel() {
+    renderTvThemeGrid(el('st-theme') ? el('st-theme').value : 'emerald');
+    gasCall('getMosqueSettings')
+      .then(function (s) {
+        el('st-name').value = s.mosqueName || '';
+        el('st-city').value = s.city || '';
+        el('st-address').value = s.address || '';
+        el('st-bank').value = s.bankName || '';
+        el('st-acct').value = s.bankAccount || '';
+        el('st-holder').value = s.bankHolder || '';
+        el('st-qris').value = s.qrisNote || '';
+        var tvTheme = s.tvTheme || 'emerald';
+        el('st-theme').value = tvTheme;
+        renderTvThemeGrid(tvTheme);
+        el('st-layout').value = s.tvLayout || 'classic';
+        el('st-wallpaper').value = s.tvWallpaperMode || 'slide';
+        el('st-wall-opacity').value = (s.tvWallpaperOpacity !== undefined && s.tvWallpaperOpacity !== null) ? s.tvWallpaperOpacity : 28;
+        APP.customWallpapers = Array.isArray(s.tvCustomWallpapers) ? s.tvCustomWallpapers : [];
+        el('st-custom-wall-active').value = s.tvCustomWallpaperActiveId || '';
+        renderCustomWallpapersList();
+        el('st-interval').value = s.tvSlideIntervalSec || 12;
+        el('st-speed').value = s.tvRunningTextSpeedSec || 36;
+        el('st-show-donation').checked = s.tvShowDonation !== false;
+        el('st-show-verses').checked = s.tvShowVerses !== false;
+        el('st-show-daily-doa').checked = s.tvShowDailyDoa !== false;
+        el('st-show-activities').checked = s.tvShowActivities !== false;
+        el('st-doa-video-enabled').checked = s.tvDoaVideoEnabled !== false;
+        el('st-doa-video-mode').value = s.tvDoaVideoDisplayMode || 'integrated';
+        el('st-doa-video-cat').value = s.tvDoaVideoCategory || 'auto';
+        el('st-doa-video-voice').value = s.tvDoaVideoVoice || 'Charon';
+        el('st-doa-video-dur').value = (s.tvDoaVideoDurationSec !== undefined && s.tvDoaVideoDurationSec !== null) ? s.tvDoaVideoDurationSec : 22;
+        el('st-doa-video-autoplay').checked = s.tvDoaVideoAutoPlay !== false;
+        el('st-doa-video-latin').checked = s.tvDoaVideoShowLatin !== false;
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function renderCustomWallpapersList() {
+    var box = el('st-custom-wall-list');
+    if (!box) return;
+    var list = Array.isArray(APP.customWallpapers) ? APP.customWallpapers : [];
+    var activeId = el('st-custom-wall-active') ? el('st-custom-wall-active').value : '';
+    var currentMode = el('st-wallpaper') ? el('st-wallpaper').value : 'slide';
+    if (!list.length) {
+      box.innerHTML = '<div style="font-size:12px;color:#64748b;grid-column:1/-1;">Belum ada gambar wallpaper unggahan.</div>';
+      return;
+    }
+    box.innerHTML = list.map(function (item) {
+      var isAct = currentMode === 'custom' && activeId === item.id;
+      return '<div class="custom-wall-card' + (isAct ? ' active' : '') + '">' +
+        '<img class="custom-wall-thumb" src="' + escapeHtml(item.imageUrl) + '" alt="' + escapeHtml(item.name) + '">' +
+        '<div class="custom-wall-meta">' +
+        '<div style="font-size:11.5px;font-weight:700;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escapeHtml(item.name) + '</div>' +
+        '<div style="display:flex;gap:6px;">' +
+        '<button type="button" class="btn btn-sm ' + (isAct ? 'btn-primary' : 'btn-outline') + '" style="flex:1;" onclick="handleSelectCustomWallpaper(\'' + escapeHtml(item.id) + '\')">' + (isAct ? 'Dipakai' : 'Pakai Ini') + '</button>' +
+        '<button type="button" class="btn btn-sm btn-danger" onclick="handleDeleteCustomWallpaper(\'' + escapeHtml(item.id) + '\')">Hapus</button>' +
+        '</div></div></div>';
+    }).join('');
+  }
+
+  function handleSelectCustomWallpaper(id) {
+    if (el('st-wallpaper')) el('st-wallpaper').value = 'custom';
+    if (el('st-custom-wall-active')) el('st-custom-wall-active').value = id;
+    renderCustomWallpapersList();
+    showToast('Foto dipilih. Klik Simpan Pengaturan untuk menerapkan ke TV.', 'ok');
+  }
+
+  function handleUploadCustomWallpaper() {
+    var input = el('st-wall-upload-input');
+    if (!input || !input.files || !input.files.length) {
+      showToast('Pilih berkas gambar terlebih dahulu.', 'err');
+      return;
+    }
+    var file = input.files[0];
+    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(file.type || '')) {
+      showToast('Format gambar harus JPG, PNG, atau WebP.', 'err');
+      return;
+    }
+    var btn = el('btn-upload-wallpaper');
+    if (btn) btn.disabled = true;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var img = new Image();
+      img.onload = function () {
+        var ratio = Math.min(1, 1280 / (img.naturalWidth || 1280), 720 / (img.naturalHeight || 720));
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round((img.naturalWidth || 1280) * ratio));
+        canvas.height = Math.max(1, Math.round((img.naturalHeight || 720) * ratio));
+        var ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        var dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+        var label = (el('st-wall-upload-name') && el('st-wall-upload-name').value.trim()) ||
+          String(file.name || 'Foto Masjid').replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
+        gasCall('uploadCustomWallpaper', APP.session.token, { name: label, dataUrl: dataUrl })
+          .then(function (res) {
+            APP.customWallpapers = res.wallList || [];
+            if (el('st-wall-upload-name')) el('st-wall-upload-name').value = '';
+            input.value = '';
+            renderCustomWallpapersList();
+            showToast('Gambar wallpaper berhasil diunggah.', 'ok');
+          })
+          .catch(function (err) { showToast(err.message, 'err'); })
+          .finally(function () { if (btn) btn.disabled = false; });
+      };
+      img.onerror = function () {
+        if (btn) btn.disabled = false;
+        showToast('Gambar tidak dapat dibaca.', 'err');
+      };
+      img.src = reader.result;
+    };
+    reader.onerror = function () {
+      if (btn) btn.disabled = false;
+      showToast('Gagal membaca berkas gambar.', 'err');
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function handleDeleteCustomWallpaper(id) {
+    gasCall('deleteCustomWallpaper', APP.session.token, id)
+      .then(function (res) {
+        APP.customWallpapers = res.wallList || [];
+        if (el('st-wallpaper') && res.tvWallpaperMode) el('st-wallpaper').value = res.tvWallpaperMode;
+        if (el('st-custom-wall-active')) el('st-custom-wall-active').value = res.tvCustomWallpaperActiveId || '';
+        renderCustomWallpapersList();
+        showToast('Gambar wallpaper dihapus.', 'ok');
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleSaveSettings(e) {
+    e.preventDefault();
+    var payload = {
+      mosqueName: el('st-name').value.trim(),
+      city: el('st-city').value.trim(),
+      address: el('st-address').value.trim(),
+      bankName: el('st-bank').value.trim(),
+      bankAccount: el('st-acct').value.trim(),
+      bankHolder: el('st-holder').value.trim(),
+      qrisNote: el('st-qris').value.trim(),
+      tvTheme: el('st-theme').value,
+      tvLayout: el('st-layout').value,
+      tvWallpaperMode: el('st-wallpaper').value,
+      tvWallpaperOpacity: Number(el('st-wall-opacity').value),
+      tvCustomWallpaperActiveId: el('st-custom-wall-active') ? el('st-custom-wall-active').value : '',
+      tvSlideIntervalSec: Number(el('st-interval').value),
+      tvRunningTextSpeedSec: Number(el('st-speed').value),
+      tvShowDonation: el('st-show-donation').checked,
+      tvShowVerses: el('st-show-verses').checked,
+      tvShowDailyDoa: el('st-show-daily-doa').checked,
+      tvShowActivities: el('st-show-activities').checked,
+      tvDoaVideoEnabled: el('st-doa-video-enabled').checked,
+      tvDoaVideoDisplayMode: el('st-doa-video-mode').value,
+      tvDoaVideoCategory: el('st-doa-video-cat').value,
+      tvDoaVideoVoice: el('st-doa-video-voice').value,
+      tvDoaVideoDurationSec: Number(el('st-doa-video-dur').value) || 22,
+      tvDoaVideoAutoPlay: el('st-doa-video-autoplay').checked,
+      tvDoaVideoShowLatin: el('st-doa-video-latin').checked
+    };
+    gasCall('saveMosqueSettings', APP.session.token, payload)
+      .then(function () { showToast('Pengaturan masjid & layar TV diperbarui.', 'ok'); })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* DOA HARIAN & ZIKIR PAGI PETANG                                         */
+  /* ---------------------------------------------------------------------- */
+  function loadDoaPanel() {
+    if (APP.doaCache) {
+      renderDoaList();
+      return;
+    }
+    gasCall('getDoaZikirData')
+      .then(function (data) {
+        APP.doaCache = data || { doa: [], pagi: [], petang: [], quotes: [] };
+        renderDoaList();
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function switchDoaTab(tabKey) {
+    APP.doaTab = tabKey;
+    stopDoaSpeech();
+    var btns = document.querySelectorAll('.doa-tab-btn');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', btns[i].getAttribute('data-doa-tab') === tabKey);
+    }
+    renderDoaList();
+  }
+
+  function renderDoaList() {
+    var wrap = el('doa-list-wrap');
+    if (!wrap || !APP.doaCache) return;
+    var items = APP.doaCache[APP.doaTab] || [];
+    wrap.innerHTML = items.map(function (item, idx) {
+      var target = Number(item.repeatCount) || 1;
+      var cur = Number(APP.doaCounts[item.id] || 0);
+      var done = cur >= target;
+      var title = item.title || ((item.kind || 'Ayat') + ': ' + (item.source || ''));
+      return '<div class="doa-card' + (done ? ' done' : '') + '">' +
+        '<div class="doa-card-head">' +
+          '<div><div style="font-size:11.5px;font-weight:700;color:#047857;">' + (idx + 1) + '. ' + escapeHtml(item.source || '') + ' • ' + target + '×</div>' +
+          '<div style="font-weight:800;font-size:15.5px;color:#0f172a;">' + escapeHtml(title) + '</div></div>' +
+          '<button type="button" class="btn btn-primary btn-sm" onclick="speakDoaArabic(\'' + escapeHtml(item.id) + '\')">Putar Suara Arab</button>' +
+        '</div>' +
+        '<div class="doa-arabic">' + escapeHtml(item.arabic || '') + '</div>' +
+        (item.latin ? '<div class="doa-latin">' + escapeHtml(item.latin) + '</div>' : '') +
+        '<div class="doa-trans">&ldquo;' + escapeHtml(item.translation || '') + '&rdquo;</div>' +
+        '<div class="doa-counter-bar">' +
+          '<div class="flex-row"><button type="button" class="btn btn-sm ' + (done ? 'btn-outline' : 'btn-primary') + '" onclick="incDoaCount(\'' + escapeHtml(item.id) + '\',' + target + ')">' + (done ? 'Selesai' : (target === 1 ? 'Tandai Selesai' : 'Hitung Tasbih (+1)')) + '</button>' +
+          '<span class="font-mono" style="font-weight:800;">' + cur + ' / ' + target + '</span></div>' +
+          (cur > 0 ? '<button type="button" class="btn btn-outline btn-sm" onclick="resetDoaCount(\'' + escapeHtml(item.id) + '\')">Reset</button>' : '') +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  function incDoaCount(id, target) {
+    var cur = Number(APP.doaCounts[id] || 0);
+    APP.doaCounts[id] = Math.min(target, cur + 1);
+    renderDoaList();
+  }
+
+  function resetDoaCount(id) {
+    APP.doaCounts[id] = 0;
+    renderDoaList();
+  }
+
+  function stopDoaSpeech() {
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+  }
+
+  function speakDoaArabic(id) {
+    if (!window.speechSynthesis || !APP.doaCache) {
+      showToast('Browser ini tidak mendukung pembacaan suara Bahasa Arab.', 'err');
+      return;
+    }
+    var items = APP.doaCache[APP.doaTab] || [];
+    var item = items.filter(function (x) { return x.id === id; })[0];
+    if (!item || !item.arabic) return;
+    stopDoaSpeech();
+    var u = new SpeechSynthesisUtterance(item.arabic);
+    u.lang = 'ar-SA';
+    u.rate = 0.82;
+    u.pitch = 0.95;
+    window.speechSynthesis.speak(u);
+    showToast('Memutar bacaan: ' + (item.title || item.source), 'info');
+  }
+
+  var TV_VIDEO_STATE = {
+    index: 0,
+    muted: false,
+    timer: null,
+    progressTimer: null,
+    startMs: 0,
+    durMs: 22000
+  };
+
+  function getTvVideoPool(data) {
+    var st = (data && data.settings) || {};
+    var cat = st.tvDoaVideoCategory || 'auto';
+    if (cat === 'auto') {
+      var hr = Number(jakartaDateParts(Date.now() + APP.serverOffsetMs).hh);
+      cat = (hr >= 4 && hr < 12) ? 'pagi' : ((hr >= 15 && hr < 20) ? 'petang' : 'doa');
+    }
+    var list = cat === 'doa'
+      ? (data.dailyDoa || [])
+      : (data.zikir || []).filter(function (z) { return z.group === cat; });
+    if (!list.length) list = (data.dailyDoa || []).concat(data.zikir || []);
+    return { cat: cat, list: list };
+  }
+
+  function stopTvVideoTimers() {
+    if (TV_VIDEO_STATE.timer) { clearTimeout(TV_VIDEO_STATE.timer); TV_VIDEO_STATE.timer = null; }
+    if (TV_VIDEO_STATE.progressTimer) { clearInterval(TV_VIDEO_STATE.progressTimer); TV_VIDEO_STATE.progressTimer = null; }
+  }
+
+  function renderTvVideoScene(data) {
+    var overlay = el('tv-video-overlay');
+    if (!overlay || !data) return;
+    var st = data.settings || {};
+    var poolInfo = getTvVideoPool(data);
+    if (!poolInfo.list.length) return;
+    var idx = TV_VIDEO_STATE.index % poolInfo.list.length;
+    var item = poolInfo.list[idx];
+    var label = poolInfo.cat === 'pagi' ? 'Zikir Pagi' : (poolInfo.cat === 'petang' ? 'Zikir Petang' : 'Doa Harian');
+    el('tv-video-badge').textContent = 'Video ' + label + ' • ' + (st.tvDoaVideoVoice || 'Charon');
+    el('tv-video-meta').textContent = label + ' • ' + (item.title || '') + ' (' + (item.repeatCount || 1) + '×)';
+    el('tv-video-arabic').textContent = item.arabic || '';
+    var latinEl = el('tv-video-latin');
+    latinEl.textContent = (st.tvDoaVideoShowLatin !== false && item.latin) ? item.latin : '';
+    latinEl.style.display = (st.tvDoaVideoShowLatin !== false && item.latin) ? 'block' : 'none';
+    el('tv-video-trans').textContent = '“' + (item.translation || '') + '”';
+    el('tv-video-source').textContent = item.source || '';
+    var parts = jakartaDateParts(Date.now() + APP.serverOffsetMs);
+    el('tv-video-clock').textContent = parts.hh + ':' + parts.mm + ':' + parts.ss;
+    var bg = el('tv-video-bg');
+    if (bg) {
+      TV_WALL_LIST.forEach(function (w) { bg.classList.remove('tv-wall-' + w); });
+      bg.classList.add('tv-wall-' + TV_WALL_LIST[idx % TV_WALL_LIST.length]);
+    }
+    el('tv-video-mute-btn').textContent = TV_VIDEO_STATE.muted ? 'Suara Mati' : 'Suara Aktif';
+    var eq = el('tv-video-eq');
+    if (eq) eq.classList.toggle('hidden', TV_VIDEO_STATE.muted || st.tvDoaVideoAutoPlay === false);
+
+    stopTvVideoTimers();
+    TV_VIDEO_STATE.startMs = Date.now();
+    TV_VIDEO_STATE.durMs = Math.max(10, Math.min(120, Number(st.tvDoaVideoDurationSec) || 22)) * 1000;
+    var fill = el('tv-video-progress-fill');
+    if (fill) fill.style.width = '2%';
+    TV_VIDEO_STATE.progressTimer = setInterval(function () {
+      var pct = Math.min(100, ((Date.now() - TV_VIDEO_STATE.startMs) / TV_VIDEO_STATE.durMs) * 100);
+      if (fill) fill.style.width = pct + '%';
+    }, 250);
+    TV_VIDEO_STATE.timer = setTimeout(skipTvVideoScene, TV_VIDEO_STATE.durMs);
+
+    if (!TV_VIDEO_STATE.muted && st.tvDoaVideoAutoPlay !== false && window.speechSynthesis && item.arabic) {
+      stopDoaSpeech();
+      var u = new SpeechSynthesisUtterance(item.arabic);
+      u.lang = 'ar-SA';
+      u.rate = 0.82;
+      window.speechSynthesis.speak(u);
+    }
+  }
+
+  function updateTvVideoOverlayState(data) {
+    var overlay = el('tv-video-overlay');
+    if (!overlay) return;
+    var st = (data && data.settings) || {};
+    var wantFull = st.tvLayout === 'video_doa' || (st.tvDoaVideoEnabled !== false && st.tvDoaVideoDisplayMode === 'fullscreen_video');
+    if (wantFull && data) {
+      overlay.classList.remove('hidden');
+      renderTvVideoScene(data);
+    } else {
+      overlay.classList.add('hidden');
+      stopTvVideoTimers();
+    }
+  }
+
+  function toggleTvVideoMute() {
+    TV_VIDEO_STATE.muted = !TV_VIDEO_STATE.muted;
+    if (TV_VIDEO_STATE.muted) stopDoaSpeech();
+    if (APP.tvData) renderTvVideoScene(APP.tvData);
+  }
+
+  function skipTvVideoScene() {
+    TV_VIDEO_STATE.index += 1;
+    if (APP.tvData) renderTvVideoScene(APP.tvData);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* PENGGUNA & GANTI PASSWORD                                              */
+  /* ---------------------------------------------------------------------- */
+  function handleChangePassword(e) {
+    e.preventDefault();
+    var oldP = el('cp-old').value;
+    var newP = el('cp-new').value;
+    gasCall('changePassword', APP.session.token, oldP, newP)
+      .then(function () {
+        el('change-password-form').reset();
+        showToast('Password akun Anda berhasil diperbarui.', 'ok');
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function loadUsersPanel() {
+    if (APP.session.role !== 'Super Admin' && APP.session.role !== 'Ketua DKM') return;
+    gasCall('getUsers', APP.session.token)
+      .then(function (list) {
+        el('users-tbody').innerHTML = (list || []).map(function (u) {
+          return '<tr><td class="font-mono">' + escapeHtml(u.username) + '</td>' +
+            '<td><strong>' + escapeHtml(u.fullName) + '</strong></td>' +
+            '<td>' + escapeHtml(u.email || '-') + '</td>' +
+            '<td>' + escapeHtml(u.role) + '</td>' +
+            '<td><span class="status-text ' + (u.active ? 'st-ok' : 'st-err') + '">' + (u.active ? 'Aktif' : 'Nonaktif') + '</span></td>' +
+            '<td class="font-mono" style="font-size:11.5px;">' + escapeHtml(String(u.lastLogin || '-').slice(0, 16).replace('T', ' ')) + '</td></tr>';
+        }).join('');
+      })
+      .catch(function (err) { showToast(err.message, 'err'); });
+  }
+
+  function handleSaveUser(e) {
+    e.preventDefault();
+    gasCall('saveUser', APP.session.token, {
+      id: el('us-id').value || '',
+      username: el('us-username').value.trim(),
+      fullName: el('us-name').value.trim(),
+      email: el('us-email').value.trim(),
+      role: el('us-role').value,
+      password: el('us-pass').value,
+      active: el('us-active').checked
+    }).then(function () {
+      showToast('Data pengguna berhasil disimpan.', 'ok');
+      el('user-form').reset();
+      el('us-id').value = '';
+      el('us-active').checked = true;
+      loadUsersPanel();
+    }).catch(function (err) { showToast(err.message, 'err'); });
+  }
+</script>

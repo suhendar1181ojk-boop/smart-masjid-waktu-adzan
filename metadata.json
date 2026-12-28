@@ -1,0 +1,6 @@
+{
+  "name": "SMART MOSQUE – Masjid Nurul Hidayah",
+  "description": "Sistem manajemen masjid terintegrasi, jadwal salat Muhammadiyah, countdown azan & iqomah, keuangan multi-dana, dan digital signage Android TV beserta paket lengkap Google Apps Script.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
